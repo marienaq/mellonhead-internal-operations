@@ -1,18 +1,16 @@
 import { useEffect } from 'react';
-import { closeSheet, getData, getUi, refresh, reloadWhenIdle, setMode, startRemote, useStore } from './lib/store';
-import { CUR_WEEK, makingWeek } from './lib/dates';
-import { getSession, remoteEnabled, sb } from './lib/remote';
+import { closeSheet, getUi, refresh, setMode, startRemote, useStore } from './lib/store';
+import { getSession, remoteEnabled, returnToRemembered, sb } from './lib/remote';
 import { go, useRoute } from './lib/router';
 import { Icon, ResetSheet, SignIn, Toast } from './components/ui';
-import { AddFromIdeasSheet, AddIdeaSheet, IdeasScreen, OnDeckSheet, RejectSheet } from './screens/Ideas';
-import { PlanScreen } from './screens/Plan';
-import { ChatSheet, DateSheet, LinksSheet, FieldSheet, IdeaPage, OwnHookSheet, TextSheet } from './screens/IdeaPage';
+import { AddIdeaSheet, IdeasScreen, RejectSheet } from './screens/Ideas';
+import { AddVideoSheet, ChatSheet, DateSheet, LinksSheet, FieldSheet, IdeaPage, OwnHookSheet, TextSheet } from './screens/IdeaPage';
 import { FilmScreen } from './screens/Film';
 import { ConfigScreen } from './screens/Config';
 
 let remoteStarted = false; // module-level so React's double effect in development doesn't load twice
 
-const NAV = [['ideas', 'Ideas', Icon.ideas], ['plan', 'Plan week', Icon.plan], ['film', 'Film', Icon.film], ['config', 'Config', Icon.config]] as const;
+const NAV = [['ideas', 'Ideas', Icon.ideas], ['film', 'Film', Icon.film], ['config', 'Config', Icon.config]] as const;
 
 function SheetHost() {
   const { ui } = useStore();
@@ -24,13 +22,12 @@ function SheetHost() {
     case 'field': return <FieldSheet key={key} id={s.id} k={s.k} />;
     case 'text': return <TextSheet key={key} id={s.id} k={s.k} />;
     case 'reject': return <RejectSheet key={key} id={s.id} />;
-    case 'ondeck': return <OnDeckSheet key={key} id={s.id} />;
-    case 'date': return <DateSheet key={key} id={s.id} />;
+    case 'date': return <DateSheet key={key} id={s.id} mode={s.mode} />;
     case 'own': return <OwnHookSheet key={key} id={s.id} />;
     case 'chat': return <ChatSheet key={key} id={s.id} />;
     case 'links': return <LinksSheet key={key} id={s.id} />;
     case 'add': return <AddIdeaSheet key={key} />;
-    case 'addFromIdeas': return <AddFromIdeasSheet key={key} />;
+    case 'addVideo': return <AddVideoSheet key={key} id={s.id} />;
     case 'reset': return <ResetSheet key={key} />;
   }
 }
@@ -40,7 +37,9 @@ export function App() {
   const { ui, mode } = useStore();
   useEffect(() => {
     if (!remoteEnabled || !sb) return;
-    const begin = () => { if (!remoteStarted) { remoteStarted = true; void startRemote(); } };
+    // Once per page load: a sign-in that just finished goes back to the link she opened (not on later SIGNED_IN events,
+    // which supabase-js also fires when another signed-in tab regains focus).
+    const begin = () => { if (!remoteStarted) { remoteStarted = true; returnToRemembered(); void startRemote(); } };
     void getSession().then(s => (s ? begin() : setMode('signedOut')));
     const { data: sub } = sb.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_IN' && session) begin();
@@ -55,13 +54,9 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
   useEffect(() => { closeSheet(); }, [r]);
-  // Coming back to the tab: a new week means a clean reload; otherwise pick up changes made elsewhere.
-  // While it's open and visible, check for changes every minute.
+  // Coming back to the tab: pick up changes made elsewhere. While it's open and visible, check every minute.
   useEffect(() => {
-    const onShow = () => {
-      if (document.visibilityState !== 'visible') return;
-      if (makingWeek(undefined, getData().config.filmWeekday) !== CUR_WEEK) reloadWhenIdle(); else void refresh();
-    };
+    const onShow = () => { if (document.visibilityState === 'visible') void refresh(); };
     document.addEventListener('visibilitychange', onShow);
     const every = setInterval(() => { if (document.visibilityState === 'visible') void refresh(); }, 60_000);
     return () => { document.removeEventListener('visibilitychange', onShow); clearInterval(every); };
@@ -78,10 +73,9 @@ export function App() {
       </nav>
       <main>
         {r.screen === 'ideas' && <IdeasScreen />}
-        {r.screen === 'plan' && <PlanScreen />}
         {r.screen === 'film' && <FilmScreen />}
         {r.screen === 'config' && <ConfigScreen />}
-        {r.screen === 'idea' && <IdeaPage id={r.id} />}
+        {r.screen === 'idea' && <IdeaPage key={r.id} id={r.id} part={r.part} video={r.video} />}
       </main>
     </div>
     <nav className="tabbar" aria-label="Main">{NAV.map(([k, l, ic]) => <button key={k} className="tab" aria-current={active === k ? 'page' : undefined} onClick={() => go(k)}><span className="tab-ico">{ic}</span>{l}</button>)}</nav>

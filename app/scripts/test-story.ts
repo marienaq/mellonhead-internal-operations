@@ -1,7 +1,7 @@
 /* Tests for "Make hooks and storyboard" (netlify/lib/story.ts), with a fake database and a fake Claude.
  * No network, no cost. Run: npx tsx scripts/test-story.ts */
 import {
-  answerText, ask, cantRun, cardOf, folderOf, hooksPathFor, stepSchema, loadContext, REFERENCES, runStory, SKILL_HOOKS, SKILL_STORYBOARD,
+  answerText, ask, cantRun, cardOf, folderOf, hooksPathFor, hooksPrompt, stepSchema, loadContext, REFERENCES, runStory, SKILL_HOOKS, SKILL_STORYBOARD,
   startStory, storyboardPathFor, system, usageOf, wouldReplace, type Context, type Row,
 } from '../netlify/lib/story';
 
@@ -9,9 +9,9 @@ let failures = 0;
 const check = (name: string, ok: boolean, got: unknown = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : '  ' + JSON.stringify(got)}`); if (!ok) failures++; };
 
 /* ---------- A fake of the supabase-js calls story.ts makes ---------- */
-const KEYS: Record<string, string> = { ideas: 'id', docs: 'path', jobs: 'id', takes: 'n', stories: 'key', config_versions: 'n' };
+const KEYS: Record<string, string> = { ideas: 'id', videos: 'id', docs: 'path', jobs: 'id', takes: 'n', stories: 'key', config_versions: 'n' };
 class FakeDb {
-  t: Record<string, Row[]> = { ideas: [], docs: [], jobs: [], takes: [], stories: [], config_versions: [] };
+  t: Record<string, Row[]> = { ideas: [], videos: [], docs: [], jobs: [], takes: [], stories: [], config_versions: [] };
   clock = 0;
   /** Runs once, before the next update: stands in for MQ editing in the app at that moment. */
   before: ((db: FakeDb) => void) | null = null;
@@ -43,8 +43,8 @@ class Q implements PromiseLike<{ data: unknown; error: { message: string; code?:
       const row = { archived: false, ...clone(this.payload), updated_at: this.db.stamp() } as Row;
       if (this.table === 'jobs') {
         row.id ??= crypto.randomUUID(); row.step ??= 'queued';
-        // jobs_one_live_idx: one live story job per idea.
-        if (rows.some(r => r.idea_id === row.idea_id && ['queued', 'hooks', 'storyboard'].includes(String(r.step)))) return { data: null, error: { message: 'duplicate', code: '23505' } };
+        // jobs_one_live_idx: one live story job per video.
+        if (rows.some(r => r.video_id === row.video_id && ['queued', 'hooks', 'storyboard'].includes(String(r.step)))) return { data: null, error: { message: 'duplicate', code: '23505' } };
       }
       if (rows.some(r => r[KEYS[this.table]] === row[KEYS[this.table]])) return { data: null, error: { message: 'duplicate', code: '23505' } };
       rows.push(row);
@@ -72,12 +72,18 @@ function freshDb(idea: Row = {}) {
   for (const p of [...REFERENCES, SKILL_HOOKS, SKILL_STORYBOARD]) db.t.docs.push({ path: p, kind: p.includes('skills/tiktok') ? 'skill' : 'reference', title: p, body: `body of ${p}`, archived: false });
   db.t.docs.push({ path: CARD, kind: 'card', title: 'Done by 2pm', body: 'The story: ...', archived: false });
   db.t.docs.push({ path: 'marketing/tiktok/story-formats/workplace-advice/brief.md', kind: 'format', title: 'WA', body: 'beat table', archived: false });
+  // Fields given in `idea` go to the row they live on: the idea's own, or the video's.
+  const IDEA_COLS = new Set(['title', 'summary', 'links', 'brief', 'source_url', 'take_n', 'story_key', 'no_story', 'notes', 'pillar', 'harm_help', 'safety']);
+  const pick = (own: boolean) => Object.fromEntries(Object.entries(idea).filter(([k]) => IDEA_COLS.has(k) === own));
   db.t.ideas.push({
-    id: 'two-pm', title: 'Done with work by 2pm', status: 'on deck', summary: 'angle', channels: ['TikTok'], links: [{ label: 'Card', url: CARD }],
-    brief: '', source_url: null, take_n: 3, story_key: null, no_story: false, hooks: [], chosen: null, rehook: null,
-    beats: [], script: [], prep: [], prep_done: [], drafted: ['feeling'], look: {}, notes: [], archived: false, updated_at: db.stamp(), ...idea,
+    id: 'two-pm', title: 'Done with work by 2pm', status: 'accepted', summary: 'angle', links: [{ label: 'Card', url: CARD }],
+    brief: '', source_url: null, take_n: 3, story_key: null, no_story: false, drafted: [], notes: [], archived: false, updated_at: db.stamp(), ...pick(true),
   });
-  db.t.jobs.push({ id: '11111111-1111-1111-1111-111111111111', kind: 'story', idea_id: 'two-pm', step: 'queued', message: '', usage: {}, updated_at: db.stamp() });
+  db.t.videos.push({
+    id: 'two-pm-1', idea_id: 'two-pm', status: 'on deck', format: 'talking to camera', channels: ['TikTok'], hooks: [], chosen: null, rehook: null,
+    beats: [], script: [], prep: [], prep_done: [], drafted: ['feeling'], look: {}, archived: false, updated_at: db.stamp(), ...pick(false),
+  });
+  db.t.jobs.push({ id: '11111111-1111-1111-1111-111111111111', kind: 'story', video_id: 'two-pm-1', step: 'queued', message: '', usage: {}, updated_at: db.stamp() });
   return db;
 }
 const JOB = '11111111-1111-1111-1111-111111111111';
@@ -102,7 +108,8 @@ const fakeAsk = (answers: (Ans | Error)[]) => {
 };
 const sb = (db: FakeDb) => db as unknown as Parameters<typeof runStory>[0];
 const job = (db: FakeDb) => db.t.jobs[0];
-const idea = (db: FakeDb) => db.t.ideas.find(i => i.id === 'two-pm')!;
+/** The video the runs write to (hooks, beats, script, look...). */
+const idea = (db: FakeDb) => db.t.videos.find(i => i.id === 'two-pm-1')!;
 
 /* ---------- Pure helpers ---------- */
 {
@@ -110,11 +117,13 @@ const idea = (db: FakeDb) => db.t.ideas.find(i => i.id === 'two-pm')!;
   check('folderOf the card', folderOf(CARD) === 'marketing/tiktok/story-formats/workplace-advice');
   check('folderOf no card is own-ideas', folderOf(null) === 'marketing/tiktok/own-ideas');
   const ctx = { idea: { id: 'mine', links: [] } } as unknown as Context;
-  check('paths without a card use the idea id', hooksPathFor(ctx) === 'marketing/tiktok/own-ideas/hooks/mine.md' && storyboardPathFor(ctx) === 'marketing/tiktok/own-ideas/storyboards/mine.md');
-  check('cantRun: not TikTok', cantRun({ idea: { channels: ['LinkedIn'] }, card: null, brief: null } as unknown as Context) === 'This idea is not planned for TikTok.');
+  check('paths without a card use the video id', hooksPathFor(ctx) === 'marketing/tiktok/own-ideas/hooks/mine.md' && storyboardPathFor(ctx) === 'marketing/tiktok/own-ideas/storyboards/mine.md');
+  check('cantRun: not TikTok', cantRun({ idea: { channels: ['LinkedIn'] }, card: null, brief: null } as unknown as Context) === 'This video is not planned for TikTok.');
   check('cantRun: nothing to work from', !!cantRun({ idea: { channels: ['TikTok'], summary: '' }, card: null, brief: null } as unknown as Context));
   check('wouldReplace: her pick and her lines', JSON.stringify(wouldReplace({ chosen: '0', script: [{ t: 'x', d: false }], beats: [] })) === JSON.stringify(['the hook you picked', 'script lines you wrote']));
   check('wouldReplace: nothing yet', wouldReplace({ chosen: null, script: [], beats: [], hooks: [] }).length === 0);
+  check('wouldReplace (storyboard): look she wrote and prep she ticked count, drafted look does not', JSON.stringify(wouldReplace({ chosen: '0', hooks: [{}], script: [], beats: [], look: { setup: 'desk', outfit: 'green' }, drafted: ['look.outfit'], prep_done: [0] }, 'storyboard')) === JSON.stringify(['look notes you wrote', 'prep you ticked'])
+    && wouldReplace({ chosen: null, hooks: [{}], script: [], beats: [], look: { setup: 'desk' }, drafted: ['look.setup'], prep_done: [] }, 'storyboard').length === 0);
 }
 
 /* ---------- The whole run ---------- */
@@ -131,7 +140,7 @@ const idea = (db: FakeDb) => db.t.ideas.find(i => i.id === 'two-pm')!;
   check('run: script lines drafted, her gaps noted', JSON.stringify(i.script) === JSON.stringify([{ t: 'So here is the thing', d: true }, { t: '[your take]', d: true, g: 'her take on it' }]));
   check('run: look saved and marked drafted, existing drafted kept', (i.look as Row).outfit === 'green' && (i.drafted as string[]).includes('look.outfit') && (i.drafted as string[]).includes('feeling'));
   check('run: prep saved, ticks reset', JSON.stringify(i.prep) === '["Print the post"]' && JSON.stringify(i.prep_done) === '[]');
-  check('run: hooks doc saved by the card slug', db.t.docs.some(d => d.path === 'marketing/tiktok/story-formats/workplace-advice/hooks/2026-11-15-done-by-two-pm.md' && d.kind === 'hooks' && d.idea_id === 'two-pm'));
+  check('run: hooks doc saved by the card slug', db.t.docs.some(d => d.path === 'marketing/tiktok/story-formats/workplace-advice/hooks/2026-11-15-done-by-two-pm.md' && d.kind === 'hooks' && d.video_id === 'two-pm-1'));
   check('run: storyboard doc saved', db.t.docs.some(d => d.path === 'marketing/tiktok/story-formats/workplace-advice/storyboards/2026-11-15-done-by-two-pm.md' && d.body === '# Storyboard'));
   check('run: job done with what it made and the cost', job(db).step === 'done' && /1 hooks and a 2-beat storyboard\. Placed take #3\. \(about 34¢\)/.test(String(job(db).message)), job(db).message);
   check('run: the prompt carries the card, the format brief and her take', calls[0].prompt.includes('The story: ...') && calls[0].prompt.includes('beat table') && calls[0].prompt.includes('Tools do not fix process'));
@@ -165,23 +174,26 @@ const idea = (db: FakeDb) => db.t.ideas.find(i => i.id === 'two-pm')!;
   check('error: job failed with the reason', job(db).step === 'failed' && job(db).message === 'The answer was cut off (too long).');
   check('error: finished_at set', !!job(db).finished_at);
 }
-{ // 5. She edits the idea while it saves: her edit stays, the save retries on the new row.
+{ // 5. She edits the video while it saves: her edit stays, the save retries on the new row.
   const db = freshDb();
   const { f } = fakeAsk([{ out: HOOKS, refused: null, usage: U }, { out: BOARD, refused: null, usage: U }]);
   let armed = 0;
   const wrapped = (async (...a: Parameters<typeof f>) => {
-    if (armed++ === 1) db.before = d => { const x = d.t.ideas.find(r => r.id === 'two-pm')!; x.title = 'Her new title'; x.updated_at = d.stamp(); };
+    if (armed++ === 1) db.before = d => { const x = d.t.videos.find(r => r.id === 'two-pm-1')!; x.label = 'Her new label'; x.updated_at = d.stamp(); };
     return f(...a);
   }) as typeof f;
   await runStory(sb(db), JOB, wrapped, {} as never);
-  check('clash: her title kept and the storyboard saved', idea(db).title === 'Her new title' && (idea(db).beats as unknown[]).length === 2 && job(db).step === 'done', { title: idea(db).title, step: job(db).step });
+  check('clash: her label kept and the storyboard saved', idea(db).label === 'Her new label' && (idea(db).beats as unknown[]).length === 2 && job(db).step === 'done', { label: idea(db).label, step: job(db).step });
 }
 { // 6. The prompt follows the writing guide.
   const db = freshDb();
-  const ctx = await loadContext(sb(db), 'two-pm');
+  const ctx = await loadContext(sb(db), 'two-pm-1');
   const text = system(ctx).map(b => b.text).join('');
   check('prompt: the frame has no em dash or double hyphen', !/—|--/.test(text.split('<doc')[0]));
   check('prompt: one cached system block', system(ctx).length === 1 && !!system(ctx)[0].cache_control);
+  const facts = hooksPrompt(ctx);
+  check('prompt: the video and its idea together (format from the video, angle and take from the idea)', facts.includes('"format": "talking to camera"') && facts.includes('"angle": "angle"') && facts.includes('"idea_id": "two-pm"') && facts.includes('Tools do not fix process'));
+  check('prompt: the idea row\'s old copies never leak in', !('week' in ctx.idea) || !facts.includes('"week"'));
 }
 
 { // 7. (review M2) She picks her own hook while the hooks are being written: it stops and leaves her pick alone.
@@ -199,13 +211,13 @@ const idea = (db: FakeDb) => db.t.ideas.find(i => i.id === 'two-pm')!;
   await runStory(sb(db), JOB, wrapped, {} as never);
   check('typed mid-run: her line kept, hooks in, job stopped', JSON.stringify(idea(db).script) === '[{"t":"my own line","d":false}]' && (idea(db).hooks as unknown[]).length === 1 && job(db).step === 'stopped');
 }
-{ // 9. (review L7) Two ideas from one card: the second gets its own hooks file instead of overwriting the first's.
+{ // 9. (review L7) Two videos from one card: the second gets its own hooks file instead of overwriting the first's.
   const db = freshDb();
-  db.t.docs.push({ path: 'marketing/tiktok/story-formats/workplace-advice/hooks/2026-11-15-done-by-two-pm.md', kind: 'hooks', body: 'theirs', idea_id: 'other-idea', archived: false, updated_at: db.stamp() });
+  db.t.docs.push({ path: 'marketing/tiktok/story-formats/workplace-advice/hooks/2026-11-15-done-by-two-pm.md', kind: 'hooks', body: 'theirs', video_id: 'other-video', archived: false, updated_at: db.stamp() });
   const { f } = fakeAsk([{ out: HOOKS, refused: null, usage: U }, { out: BOARD, refused: null, usage: U }]);
   await runStory(sb(db), JOB, f, {} as never);
   check('shared card: the other idea\'s file untouched', db.t.docs.find(d => d.path.endsWith('hooks/2026-11-15-done-by-two-pm.md'))!.body === 'theirs');
-  check('shared card: this idea saved beside it', db.t.docs.some(d => d.path.endsWith('hooks/2026-11-15-done-by-two-pm--two-pm.md') && d.idea_id === 'two-pm'));
+  check('shared card: this video saved beside it', db.t.docs.some(d => d.path.endsWith('hooks/2026-11-15-done-by-two-pm--two-pm-1.md') && d.video_id === 'two-pm-1'));
 }
 { // 10. (review H1) Each call gets a timeout that fits the 15-minute limit, shrinking as time passes.
   const db = freshDb();
@@ -264,7 +276,7 @@ const idea = (db: FakeDb) => db.t.ideas.find(i => i.id === 'two-pm')!;
 }
 { // 17. Her take written in the angle reaches the prompt as her words.
   const db = freshDb({ summary: 'An office worker automated a workflow.\n----\nmy take: protect yourself if they do not trust you', take_n: null });
-  const ctx = await loadContext(sb(db), 'two-pm');
+  const ctx = await loadContext(sb(db), 'two-pm-1');
   const { storyboardPrompt } = await import('../netlify/lib/story');
   const p = storyboardPrompt(ctx, []);
   check('angle take: flagged as her words, no "waiting"', /Her take is in the angle/.test(p) && !/none yet/.test(p) && p.includes('protect yourself'));
@@ -316,10 +328,10 @@ check('usageOf: unknown model priced high, not low', usageOf({ iterations: [{ mo
 {
   const db = freshDb({ hooks: [{ spoken: 'A', onscreen: '', frame: '', format: 'question', payoff: '', rec: false }], chosen: '0' });
   db.t.jobs = [];
-  const r = await startStory(sb(db), 'two-pm', false, async () => true, 'storyboard');
+  const r = await startStory(sb(db), 'two-pm-1', false, async () => true, 'storyboard');
   check('start storyboard only: no replace prompt for her pick', r.status === 202 && (db.t.jobs[0].options as Row).mode === 'storyboard');
   const db2 = freshDb(); db2.t.jobs = [];
-  const r2 = await startStory(sb(db2), 'two-pm', false, async () => true, 'storyboard');
+  const r2 = await startStory(sb(db2), 'two-pm-1', false, async () => true, 'storyboard');
   check('start storyboard only: needs hooks first', r2.status === 400);
 }
 {
@@ -327,25 +339,44 @@ check('usageOf: unknown model priced high, not low', usageOf({ iterations: [{ mo
   db.t.jobs = [];
   let launched = 0;
   const launch = async () => { launched++; return true; };
-  const r1 = await startStory(sb(db), 'two-pm', false, launch);
+  const r1 = await startStory(sb(db), 'two-pm-1', false, launch);
   check('start: asks before replacing her pick', r1.status === 409 && /hook you picked/.test(String(r1.body.confirm)) && launched === 0 && db.t.jobs.length === 0);
-  const r2 = await startStory(sb(db), 'two-pm', true, launch);
+  const r2 = await startStory(sb(db), 'two-pm-1', true, launch);
   check('start: with replace, a job is queued and launched', r2.status === 202 && launched === 1 && db.t.jobs.length === 1 && db.t.jobs[0].step === 'queued');
-  const r3 = await startStory(sb(db), 'two-pm', true, launch);
+  const r3 = await startStory(sb(db), 'two-pm-1', true, launch);
   check('start: a second tap while it runs is refused', r3.status === 409 && /already working/.test(String(r3.body.error)) && launched === 1);
   db.t.jobs[0].updated_at = '2020-01-01T00:00:00.000Z'; db.t.jobs[0].step = 'storyboard';
-  const r4 = await startStory(sb(db), 'two-pm', true, launch);
+  const r4 = await startStory(sb(db), 'two-pm-1', true, launch);
   check('start: a run that died is marked failed and a new one starts', r4.status === 202 && db.t.jobs[0].step === 'failed' && /ran out of time/.test(String(db.t.jobs[0].message)) && db.t.jobs.length === 2);
 }
 {
   const db = freshDb(); db.t.jobs = [];
-  const r = await startStory(sb(db), 'two-pm', false, async () => false);
+  const r = await startStory(sb(db), 'two-pm-1', false, async () => false);
   check('start: a worker that will not start leaves no live job', r.status === 502 && db.t.jobs[0].step === 'failed');
   const db2 = freshDb({ channels: ['LinkedIn'] }); db2.t.jobs = [];
-  const r2 = await startStory(sb(db2), 'two-pm', false, async () => true);
+  const r2 = await startStory(sb(db2), 'two-pm-1', false, async () => true);
   check('start: not TikTok is refused', r2.status === 400 && db2.t.jobs.length === 0);
   const r3 = await startStory(sb(db2), 'nope', false, async () => true);
   check('start: an idea she cannot see is not found', r3.status === 404);
+}
+
+/* ---------- Skits: hooks only ---------- */
+{
+  const launch = async () => true;
+  let db = freshDb({ style: 'skit' });
+  const r = await startStory(sb(db), 'two-pm-1', false, launch, 'both');
+  check('skit: hooks and storyboard is refused (the script comes from the rounds)', r.status === 400 && String(r.body.error).includes('rounds'), r);
+  db = freshDb({ style: 'skit' });
+  db.t.jobs.length = 0;
+  const ok = await startStory(sb(db), 'two-pm-1', false, launch, 'hooks');
+  check('skit: hooks only starts', ok.status === 202, ok);
+  db = freshDb({ chosen: '0', hooks: HOOKS.hooks, script: [{ t: 'mine', d: false }], beats: [{ t: 'b' }] });
+  check('wouldReplace in hooks mode: only the pick, never her lines or beats', JSON.stringify(wouldReplace(idea(db), 'hooks')) === JSON.stringify(['the hook you picked']));
+  db = freshDb({ beats: [{ t: 'keep me' }] });
+  job(db).options = { mode: 'hooks' };
+  const { f, calls } = fakeAsk([{ out: { ...BOARD, ...HOOKS, beats: [], script: [], storyboard_markdown: '' }, refused: null, usage: U }]);
+  await runStory(sb(db), JOB, f, {} as never);
+  check('hooks mode: one call, hooks saved, storyboard untouched, done', calls.length === 1 && idea(db).hooks.length === 1 && (idea(db).beats as Row[])[0].t === 'keep me' && job(db).step === 'done', job(db));
 }
 
 console.log(failures ? `\n${failures} failed` : '\nAll passed');

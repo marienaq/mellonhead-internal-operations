@@ -494,3 +494,41 @@ textarea { min-height: 100px; resize: vertical; }
 .pick-row { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; align-items: center; }
 .pick-row .rdot { grid-column: 1; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); border: 0; }
+
+/* ---------- Skit rounds ---------- */
+.round { display: grid; gap: 12px; }
+.round > p { margin: 0; }
+.round details.cast summary, details.earlier summary { cursor: pointer; font-weight: 600; font-size: 14px; }
+.round details.cast ul, .cast-list { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13px; }
+.beat-round { display: grid; gap: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.beat-round h3 { margin: 0; font-size: 16px; }
+.options { display: grid; grid-auto-flow: column; grid-auto-columns: 88%; gap: 12px; overflow-x: auto; scroll-snap-type: x mandatory; padding: 2px 2px 10px; margin: 0 -2px; }
+@media (min-width: 700px) { .options { grid-auto-flow: row; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); overflow: visible; } }
+.option { scroll-snap-align: start; padding: 12px; display: flex; flex-direction: column; gap: 8px; border: 2px solid transparent; min-width: 0; }
+.option.keep { border-color: var(--go); }
+.option.cut { opacity: .6; }
+.option .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.option .pitch-line { margin: 0; font-weight: 600; }
+.lines { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+ol.lines { list-style: decimal; padding-left: 20px; }
+.line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 14px; line-height: 1.4; }
+.line .label { font-size: 11px; font-weight: 700; color: var(--ink-3); min-width: 2.2em; }
+.line .say { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.line .say input { width: 100%; }
+.line.kept .say { font-weight: 600; }
+.line.cut .say { text-decoration: line-through; color: var(--ink-3); }
+.line .needs { font-style: italic; color: var(--ink-2); }
+.markbtns { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+.btn.cut { background: var(--gut-no); border-color: var(--gut-no); color: #fff; }
+.version { background: var(--ground); border-radius: 12px; padding: 10px 12px; display: grid; gap: 8px; }
+.add-line { display: flex; gap: 6px; flex-wrap: wrap; }
+.add-line select { flex: 0 1 auto; max-width: 45%; }
+.add-line input { flex: 1 1 160px; min-width: 0; }
+.beat-note { width: 100%; }
+.round-note { display: grid; gap: 4px; }
+.round-actions { padding: 12px 14px; display: grid; gap: 8px; margin-top: 12px; }
+.round-actions p { margin: 0; }
+details.earlier { margin-top: 12px; }
+details.earlier .round { margin-top: 12px; padding: 12px; border: 1px dashed var(--line); border-radius: 12px; }
+/* 16px so iOS doesn't zoom in when she taps a field */
+.round input, .round textarea, .round select { font-size: 16px; }

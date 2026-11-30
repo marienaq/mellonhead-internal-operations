@@ -1,10 +1,10 @@
-import type { Block, Data, Idea, OptKey, Status } from './types';
-import { addDays, CUR_WEEK, md, today } from './dates';
-import { findIdea, getData, toast, update } from './store';
+import type { Data, Idea, IdeaStatus, OptKey, Status, Video } from './types';
+import { md, today, wmd } from './dates';
+import { findIdea, findVideo, toast, update } from './store';
 
 export const cap = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
-export const WEEK_STATUSES: Status[] = ['on deck', 'in progress', 'scheduled', 'published'];
-export const FLOW: Status[] = ['proposed', 'on deck', 'in progress', 'scheduled', 'published'];
+/** A video's steps, in order. Cancelled sits beside them. */
+export const FLOW: Status[] = ['proposed', 'backlog', 'on deck', 'in progress', 'scheduled', 'published'];
 export const PERSONAS: import('./types').Persona[] = ['Dawn', 'Alex', 'Paloma'];
 const PERSONA_DEFAULT: Record<import('./types').Persona, string> = { Dawn: 'wants it good for people', Alex: 'wants the how', Paloma: 'wants the plot' };
 /** What each gut-check person wants, from Config (foundation.md), until a config version carries it. */
@@ -34,13 +34,13 @@ export const LEVEL_TEXT: Record<Level, string> = {
   yellow: 'Yellow: one of the two from you',
   red: 'Red: mostly drafted, not much from you yet',
 };
-export const gapsOf = (i: Idea) => i.beats.map((b, n) => ({ n: n + 1, gap: b.gap })).filter(g => g.gap);
-export const waitsOf = (i: Idea) => i.beats.map((b, n) => ({ n: n + 1, who: b.waitingOn })).filter(g => g.who);
+export const gapsOf = (v: Video) => v.beats.map((b, n) => ({ n: n + 1, gap: b.gap })).filter(g => g.gap);
+export const waitsOf = (v: Video) => v.beats.map((b, n) => ({ n: n + 1, who: b.waitingOn })).filter(g => g.who);
 
-/* ---------- Mix (brief §6.3) ---------- */
-/** An idea that's decided not to be in a series. series can't be null in the database ('' means not decided yet). */
+/* ---------- Series ---------- */
+/** A video that's decided not to be in a series. series can't be null in the database ('' means not decided yet). */
 export const NO_SERIES = 'none';
-export const inSeries = (i: Idea) => !!i.series && i.series !== NO_SERIES;
+export const inSeries = (v: Video) => !!v.series && v.series !== NO_SERIES;
 
 /** Jessi Jean's 3-2-1 weekly mix (foundation.md). A week aims for 3 authority, 2 storyline, 1 personality, 1 follow the signal. */
 export const TYPE_HELP: Record<string, string> = {
@@ -50,77 +50,23 @@ export const TYPE_HELP: Record<string, string> = {
   'follow the signal': 'More of what already landed: a follow-up or new angle on a video that got comments, saves or shares.',
 };
 
-export const LOCK: Record<string, 'min' | 'max'> = { 'style.each': 'min', 'style.others': 'min', 'style.series': 'max', 'hh.gap': 'min', 'cta.with': 'min', 'feeling.each': 'min' };
+/* ---------- Mix targets (Config). Nothing counts them on screen until the new pick-next algorithm (D60, D69). ---------- */
+export const LOCK: Record<string, 'min' | 'max'> = { 'style.each': 'min', 'style.others': 'min', 'style.series': 'max', 'hh.gap': 'min', 'feeling.each': 'min', 'difficulty.5': 'min' };
 export const TARGET_LABEL: Record<string, string> = {
   'type.authority': 'Authority', 'type.storyline': 'Storyline', 'type.personality': 'Personality', 'type.follow the signal': 'Follow the signal',
   'pillar.Value': 'Value', 'pillar.Messy': 'Messy', 'pillar.Building': 'Building', 'pillar.Perspective': 'Perspective', 'pillar.Grounded': 'Grounded',
   'style.each': 'Any one style', 'style.others': "Other people's stories", 'style.series': 'Running series episodes',
-  'camera.talking': 'Talking head', 'hh.gap': 'Gap between harm and help', 'cta.with': 'Videos with a call to action', 'feeling.each': 'Any one feeling',
+  'hh.gap': 'Gap between harm and help', 'feeling.each': 'Any one feeling',
+  'format.talking to camera': 'Talking to camera', 'format.skit': 'Skits', 'difficulty.5': 'Videos rated 5 (dread it)', 'funnel.bottom': 'Bottom of the funnel (lead, purchase)',
 };
-export interface MixRow { key: string; label: string; sub?: string; color?: string; match: (i: Idea) => boolean; matchLabel?: string; count: number; scale: number; lo: number; hi: number; bad: boolean }
-export interface Dim { id: string; title: string; win: number; note?: string; rows: MixRow[]; off: boolean; line: string }
+export const targetLabel = (k: string) => TARGET_LABEL[k] ?? cap(k.split('.').slice(1).join('.'));
 
-export function counted(d: Data, w: string) {
-  return d.ideas.filter(i => (i.week === w && ['on deck', 'in progress', 'scheduled'].includes(i.status)) || (d.includeProposed && i.status === 'proposed'));
-}
-export function targetText(d: Data, key: string) {
-  const [lo, hi] = d.targets[key]; const lock = LOCK[key];
-  if (lock === 'min') return `at most ${hi}`;
-  if (lock === 'max') return `at least ${lo}`;
-  return lo === hi ? `target ${lo}` : `target ${lo} to ${hi}`;
-}
-export const rowFlagText = (r: { count: number; lo: number; hi: number }) => (r.count < r.lo ? `${r.lo - r.count} short` : r.count > r.hi ? `${r.count - r.hi} over` : '');
-
-export function computeMix(d: Data, w: string): Dim[] {
-  const c = counted(d, w); const n = (f: (i: Idea) => boolean) => c.filter(f).length;
-  const prev = d.ideas.filter(i => i.week === addDays(w, -7) && WEEK_STATUSES.includes(i.status));
-  type R = Omit<MixRow, 'lo' | 'hi' | 'bad'>;
-  const dims: { id: string; title: string; win: number; note?: string; rows: R[] }[] = [];
-  dims.push({ id: 'type', title: 'Type', win: 7, rows: d.opts.type.map(t => ({ key: 'type.' + t, label: cap(t), match: (i: Idea) => i.type === t, count: n(i => i.type === t), scale: 5 })).filter(r => d.targets[r.key]) });
-  dims.push({ id: 'pillar', title: 'Pillar', win: 14, note: `This week plus ${prev.length} videos from the week of ${md(addDays(w, -7))}`, rows: d.pillars.map(p => ({ key: 'pillar.' + p.name, label: p.name, color: p.color, match: (i: Idea) => i.pillar === p.name, count: n(i => i.pillar === p.name) + prev.filter(i => i.pillar === p.name).length, scale: 8 })).filter(r => d.targets[r.key]) });
-  const styles = [...new Set(c.map(i => i.style).filter(Boolean))];
-  const others = (i: Idea) => ['AI-ITA', 'workplace advice'].includes(i.style);
-  dims.push({ id: 'style', title: 'Content style', win: 7, rows: [
-    ...styles.map(s => ({ key: 'style.each', label: cap(s), match: (i: Idea) => i.style === s, count: n(i => i.style === s), scale: 5 })),
-    { key: 'style.others', label: "Other people's stories", sub: 'AI-ITA and workplace advice', match: others, count: n(others), scale: 7 },
-    { key: 'style.series', label: 'Running series episodes', match: (i: Idea) => inSeries(i), count: n(i => inSeries(i)), scale: 7 }] });
-  const nonTalk = [...new Set(c.filter(i => i.onCamera && i.onCamera !== 'talking head').map(i => i.onCamera))];
-  dims.push({ id: 'camera', title: 'On camera', win: 7, note: nonTalk.length ? 'Also this week: ' + nonTalk.join(', ') : '', rows: [{ key: 'camera.talking', label: 'Talking head', match: i => i.onCamera === 'talking head', count: n(i => i.onCamera === 'talking head'), scale: 7 }] });
-  const harm = n(i => i.harmHelp === 'harm'), help = n(i => i.harmHelp === 'help'), neu = n(i => i.harmHelp === 'neutral'), both = n(i => i.harmHelp === 'both');
-  const big = harm >= help ? 'harm' : 'help';
-  dims.push({ id: 'hh', title: 'Harm or help', win: 7, note: `Harm ${harm} · Help ${help} · Neutral ${neu}${both ? ` · Both ${both}` : ''} (neutral and both don't count)`, rows: [{ key: 'hh.gap', label: 'Gap between harm and help', match: i => i.harmHelp === big, matchLabel: big, count: Math.abs(harm - help), scale: 5 }] });
-  const withCta = (i: Idea) => !!i.cta && i.cta !== 'none';
-  dims.push({ id: 'cta', title: 'Call to action', win: 7, note: c.filter(withCta).map(i => i.cta).join(', '), rows: [{ key: 'cta.with', label: 'Videos with one', match: withCta, count: n(withCta), scale: 7 }] });
-  const used = d.opts.feeling.concat(d.retired.feeling).filter(f => n(i => i.feeling === f) > 0);
-  dims.push({ id: 'feeling', title: 'Feeling', win: 7, note: 'Not used: ' + (d.opts.feeling.filter(f => !used.includes(f)).join(', ') || 'none'), rows: used.map(f => ({ key: 'feeling.each', label: cap(f), match: (i: Idea) => i.feeling === f, count: n(i => i.feeling === f), scale: 7 })) });
-
-  return dims.map(dm => {
-    const rows: MixRow[] = dm.rows.map(r => { const [lo, hi] = d.targets[r.key]; return { ...r, lo, hi, bad: r.count < lo || r.count > hi }; });
-    const out: Dim = { ...dm, rows, off: rows.some(r => r.bad), line: '' };
-    out.line = dimLine(out, { harm, help, neu, n: c.length });
-    return out;
-  });
-}
-function dimLine(d: Dim, x: { harm: number; help: number; neu: number; n: number }) {
-  if (d.id === 'camera') return `Talking head ${d.rows[0].count} of ${x.n}${d.note ? ' · ' + d.note.replace('Also this week: ', 'plus ') : ''}`;
-  if (d.id === 'hh') return `Harm ${x.harm} · Help ${x.help} · Neutral ${x.neu}`;
-  if (d.id === 'cta') return `${d.rows[0].count} with one${d.note ? ': ' + d.note : ''}`;
-  if (d.id === 'style') return d.rows.filter(r => r.key === 'style.each').map(r => `${r.label} ${r.count}`).join(' · ') + ` · series ${d.rows[d.rows.length - 1].count}`;
-  return d.rows.map(r => `${r.label} ${r.count}`).join(' · ') || 'Nothing counted yet';
-}
-export const dimFlag = (d: Dim) => { const r = d.rows.find(r => r.bad); return r ? `${r.label} ${r.count}, ${rowFlagText(r)}` : ''; };
-export function fixesFor(data: Data, d: Dim, w: string) {
-  return d.rows.filter(r => r.bad).map(r => {
-    const short = r.count < r.lo, gap = short ? r.lo - r.count : r.count - r.hi;
-    const name = r.key === 'hh.gap' ? `${cap(r.matchLabel || '')} is ahead of ${r.matchLabel === 'harm' ? 'help' : 'harm'} by ${r.count}` : `${r.label}: ${r.count}, ${targetText(data, r.key)}`;
-    if (short) {
-      const cands = data.ideas.filter(i => ['proposed', 'backlog'].includes(i.status) && r.match(i)).slice(0, 3);
-      return { key: r.key + r.label, text: `${name}. Add ${gap}.`, cands, act: 'on' as const, empty: r.key === 'type.follow the signal' ? 'Nothing proposed has this type yet. One gets suggested from your top videos once results come in.' : 'Nothing in New or Backlog fits. Add an idea, or ask Orca for one.' };
-    }
-    const cands = counted(data, w).filter(i => i.status === 'on deck' && i.week === w && r.match(i));
-    return { key: r.key + r.label, text: `${name}. Take ${gap} off.`, cands, act: 'off' as const, empty: '' };
-  });
-}
+/* ---------- Format, action and difficulty (#60) ---------- */
+/** Funnel stage from the action she hopes the viewer takes (Jessi Jean's workbook; MQ 2026-11-28). Derived, never stored. */
+export const FUNNEL: Record<string, 'top' | 'middle' | 'bottom'> = { view: 'top', share: 'top', follow: 'middle', 'save or comment': 'middle', lead: 'bottom', purchase: 'bottom' };
+export const funnelOf = (v: Video) => FUNNEL[v.action] ?? null;
+export const difficultyOf = (d: Data, v: Video): number | null => d.difficulty[v.format] ?? null;
+export const DIFFICULTY_TEXT: Record<number, string> = { 1: 'could do it half asleep', 2: 'easy', 3: 'takes some doing', 4: 'hard', 5: 'dread it' };
 
 /* ---------- Versions (Config history) ---------- */
 export function addVersion(d: Data, label: string, change: { field: string; from: string; to: string }) {
@@ -149,69 +95,118 @@ export function addStory(d: Data, title: string, pillar = ''): string {
   return key;
 }
 
-/* ---------- Idea fields ---------- */
-export const REHOOK: Record<string, string> = { feeling: 'feeling', take: 'take', summary: 'angle', style: 'content style', onCamera: 'on-camera setup' };
-export const LABEL: Record<string, string> = { pillar: 'Pillar', type: 'Type', feeling: 'Feeling', style: 'Content style', onCamera: 'On camera', voice: 'Voice', harmHelp: 'Harm, help or neutral', cta: 'Call to action', take: 'Take', story: 'Story', series: 'Series', safety: 'Client safety', summary: 'The angle', channels: 'Channels', innerWorld: 'Inner world' };
-export const LOOK: [keyof Idea['look'], string][] = [['setup', 'Setup'], ['outfit', 'Outfit'], ['location', 'Location'], ['props', 'Props'], ['edit', 'Edit notes']];
-export const CTA_PHRASE: Record<string, string> = { none: 'no call to action', follow: 'a follow ask', Mellonmail: 'a Mellonmail plug', 'resource landing page': 'a resource link', 'GitHub link': 'a GitHub link', 'comment question': 'a comment question' };
+/* ---------- Fields: on the idea or on the video ---------- */
+/** Fields that live on the video. Everything else in LABEL lives on the idea. */
+export const VIDEO_KEYS = new Set(['type', 'style', 'format', 'voice', 'feeling', 'action', 'series', 'channels', 'innerWorld', 'label']);
+/** Changing these sets re-hook needed. take and summary are the idea's: every video of it not yet filmed. */
+export const REHOOK: Record<string, string> = { feeling: 'feeling', take: 'take', summary: 'angle', style: 'content style', format: 'format' };
+export const LABEL: Record<string, string> = { pillar: 'Pillar', type: 'Type', feeling: 'Feeling', style: 'Content style', format: 'Format', voice: 'Voice', harmHelp: 'Harm, help or neutral', action: 'Action', take: 'Take', story: 'Story', series: 'Series', safety: 'Client safety', summary: 'The angle', channels: 'Channels', innerWorld: 'Inner world', label: 'Label' };
+export const LOOK: [keyof Video['look'], string][] = [['setup', 'Setup'], ['outfit', 'Outfit'], ['location', 'Location'], ['props', 'Props'], ['edit', 'Edit notes']];
+/** The action as it reads in the pitch: "ends with ...". */
+export const ACTION_PHRASE: Record<string, string> = { view: 'an ask to watch (top of funnel)', share: 'an ask to share (top)', follow: 'a follow ask (middle)', 'save or comment': 'an ask to save or comment (middle)', lead: 'a lead ask (bottom)', purchase: 'a purchase ask (bottom)' };
+/** What a video is called: its label, or its format, or "video n". */
+export const videoName = (d: Data, v: Video) => v.label || v.format || `video ${d.videos.filter(x => x.ideaId === v.ideaId).indexOf(v) + 1}`;
 
-export function nextEp(d: Data, name: string, self: Idea) {
-  const eps = d.ideas.filter(x => x.series === name && x.id !== self.id).map(x => x.ep || 0);
+export function nextEp(d: Data, name: string, self: Video) {
+  const eps = d.videos.filter(x => x.series === name && x.id !== self.id).map(x => x.ep || 0);
   return (eps.length ? Math.max(...eps) : 0) + 1;
 }
 
+/** Set one field. `id` is the video's id for a video field (VIDEO_KEYS, look.*), the idea's otherwise. */
 export function setField(id: string, k: string, v: string) {
   let msg = 'Saved.';
   update(d => {
-    const i = findIdea(d, id)!; let from: unknown;
-    if (k.startsWith('look.')) { const lk = k.slice(5) as keyof Idea['look']; from = i.look[lk]; i.look[lk] = v; }
-    else if (k === 'take') { from = i.take; i.take = v ? Number(v) : null; }
-    else if (k === 'story') { from = i.story ?? (i.noStory ? '' : '(not picked)'); i.story = v || null; i.noStory = !v; }
-    else if (k === 'series') { from = i.series; i.series = v; i.ep = v && v !== NO_SERIES ? (from === v ? i.ep : nextEp(d, v, i)) : null; }
-    else { from = (i as unknown as Record<string, unknown>)[k]; (i as unknown as Record<string, unknown>)[k] = v; }
-    const wasDrafted = i.drafted.includes(k);
-    i.drafted = i.drafted.filter(x => x !== k);
+    const onVideo = VIDEO_KEYS.has(k) || k.startsWith('look.');
+    const obj = (onVideo ? findVideo(d, id) : findIdea(d, id))!; let from: unknown;
+    const rec = obj as unknown as Record<string, unknown>;
+    if (k.startsWith('look.')) { const vid = obj as Video; const lk = k.slice(5) as keyof Video['look']; from = vid.look[lk]; vid.look[lk] = v; }
+    else if (k === 'take') { const i = obj as Idea; from = i.take; i.take = v ? Number(v) : null; }
+    else if (k === 'story') { const i = obj as Idea; from = i.story ?? (i.noStory ? '' : '(not picked)'); i.story = v || null; i.noStory = !v; }
+    else if (k === 'series') { const vid = obj as Video; from = vid.series; vid.series = v; vid.ep = v && v !== NO_SERIES ? (from === v ? vid.ep : nextEp(d, v, vid)) : null; }
+    else { from = rec[k]; rec[k] = v; }
+    const wasDrafted = obj.drafted.includes(k);
+    obj.drafted = obj.drafted.filter(x => x !== k);
     const changed = String(from ?? '') !== String(v ?? '');
-    if (changed && REHOOK[k] && i.hooks.length) {
+    // Re-hook: a video field marks that video; the idea's take or angle marks every video of it not filmed yet.
+    // Made, scheduled, published or cancelled videos are past hooking: only ones still to make are marked.
+    const toMake = (x: Video) => !x.filmed && ['proposed', 'backlog', 'on deck'].includes(x.status);
+    const hooked = !changed || !REHOOK[k] ? [] : onVideo ? [obj as Video] : d.videos.filter(x => x.ideaId === id && toMake(x));
+    const marked = hooked.filter(x => x.hooks.length);
+    if (marked.length) {
       const show = (x: unknown) => (k === 'take' ? (x ? '#' + x : '') : k === 'summary' ? '' : String(x ?? ''));
-      i.rehook = { field: k, from: k === 'summary' ? 'the earlier wording' : show(from), to: k === 'summary' ? 'your new wording' : show(v) };
-      msg = `${cap(REHOOK[k])} changed. Re-hook needed.`;
+      for (const x of marked) x.rehook = { field: k, from: k === 'summary' ? 'the earlier wording' : show(from), to: k === 'summary' ? 'your new wording' : show(v) };
+      msg = `${cap(REHOOK[k])} changed. Re-hook needed${marked.length > 1 ? ` on ${marked.length} videos` : ''}.`;
     } else if (changed) msg = k.startsWith('look.') ? 'Saved. Hooks unchanged.' : 'Saved.';
     else msg = wasDrafted ? 'Confirmed.' : 'No change.';
   }, undefined);
   toast(msg);
 }
 
-export function move(id: string, to: Status, extra: { week?: string; note?: string } = {}) {
-  const wk = extra.week || findIdea(getData(), id)?.week || CUR_WEEK;
-  const msg: Partial<Record<Status, string>> = { 'on deck': `On deck for the week of ${md(wk)}.`, proposed: 'Back to New.', backlog: 'Moved to backlog.', rejected: 'Rejected. Your note is saved.', 'in progress': 'In progress.' };
+/** An idea's status: proposed, accepted, rejected. Rejecting keeps her note and cancels its videos that aren't
+ * published (as rejecting from Slack does); Undo brings them back. */
+export function moveIdea(id: string, to: IdeaStatus, note?: string) {
+  let n = 0;
   update(d => {
-    const i = findIdea(d, id)!;
-    i.status = to;
-    if (to === 'on deck' || to === 'in progress') { i.week = wk; if (to === 'on deck' && d.locked[wk]) i.addedAfterLock = true; }
-    if (to === 'proposed' || to === 'backlog' || to === 'rejected') { i.week = null; i.addedAfterLock = false; }
-    if (extra.note !== undefined) i.rejectNote = extra.note;
+    const i = findIdea(d, id)!; i.status = to; if (note !== undefined) i.rejectNote = note;
+    if (to === 'rejected') for (const v of d.videos) if (v.ideaId === id && !['published', 'cancelled'].includes(v.status)) { v.status = 'cancelled'; n++; }
+  }, to === 'rejected' ? `Rejected. Your note is saved.${n ? ` ${n} video${n > 1 ? 's' : ''} cancelled.` : ''}` : to === 'proposed' ? 'Back to New.' : 'Accepted.', true);
+}
+
+/** A video's status. A work date makes it on deck (D67); backlog and proposed have none. */
+export function moveVideo(id: string, to: Status) {
+  const msg: Partial<Record<Status, string>> = { proposed: 'Back to proposed.', backlog: 'Moved to backlog.', 'in progress': 'In progress.', cancelled: 'Cancelled. It stays on the idea, crossed out.' };
+  update(d => {
+    const v = findVideo(d, id)!;
+    v.status = to;
+    if (to === 'proposed' || to === 'backlog') v.workDate = null;
+    // Saying yes to a video says yes to its idea.
+    const i = findIdea(d, v.ideaId);
+    if (i && i.status === 'proposed' && to !== 'proposed' && to !== 'cancelled') i.status = 'accepted';
   }, msg[to] || 'Saved.', true);
 }
 
-/* ---------- Film ---------- */
+/** Set a video's work date or planned post date. The other fills in with the same day when it's blank, so for now
+ * she only sets one. A work date puts a proposed or backlog video on deck. */
+export function setDate(id: string, which: 'work' | 'post', day: string | null) {
+  update(d => {
+    const v = findVideo(d, id)!;
+    if (which === 'work') { v.workDate = day; if (day && !v.postDate) v.postDate = day; if (day && (v.status === 'proposed' || v.status === 'backlog')) v.status = 'on deck'; }
+    else { v.postDate = day; if (day && !v.workDate && ['proposed', 'backlog', 'on deck'].includes(v.status)) { v.workDate = day; if (v.status !== 'on deck') v.status = 'on deck'; } }
+    if (!day && which === 'work' && v.status === 'on deck') v.status = 'backlog';
+    const i = findIdea(d, v.ideaId); if (i && i.status === 'proposed' && v.status === 'on deck') i.status = 'accepted';
+  }, day ? `${which === 'work' ? 'Work date' : 'Planned post date'} ${wmd(day)}.` : `${which === 'work' ? 'Work date' : 'Post date'} cleared.`, true);
+}
+
+/** A new video for an idea, in the format she picked. Orca drafts the rest. */
+export function addVideo(d: Data, ideaId: string, format: string): Video {
+  // Never a count: archived videos aren't loaded, and two devices adding at once would pick the same number.
+  // A short time-based suffix can't land on an existing row (migrated ones are <idea>-1; mh content numbers its own).
+  const taken = new Set(d.videos.map(v => v.id));
+  let id = `${ideaId}-${Date.now().toString(36)}`;
+  while (taken.has(id)) id = `${ideaId}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+  const i = findIdea(d, ideaId);
+  const v: Video = {
+    id, ideaId, label: '', status: 'backlog', workDate: null, postDate: null, filmOrder: null,
+    format, action: '', type: '', style: format === 'skit' ? 'skit' : '', voice: 'Mariena', feeling: '', series: '', ep: null,
+    channels: ['TikTok'], innerWorld: [], hooks: [], chosen: null, rehook: null, beats: [], gut: {}, tips: null,
+    script: [], prep: [], slate: '', look: { setup: '', outfit: '', location: '', props: '', edit: '' }, filmed: false, drafted: [], added: Date.now(),
+  };
+  d.videos.push(v);
+  if (i && i.status === 'proposed') i.status = 'accepted';
+  return v;
+}
+
+/* ---------- Film: one work day, one video at a time ---------- */
 export const GENERAL_PREP = ['Charge the mic and the phone', 'Clear the desk, camera left', 'Phone on do not disturb'];
-export const filmIdeas = (d: Data) => d.ideas.filter(i => i.week === CUR_WEEK && ['on deck', 'in progress'].includes(i.status));
-export function buildRos(d: Data): Block[] {
-  const blocks: Block[] = [];
-  filmIdeas(d).forEach(i => {
-    const outfit = i.look.outfit || 'Outfit not set yet';
-    let b = blocks.find(b => b.outfit === outfit); if (!b) blocks.push(b = { outfit, groups: [] });
-    const setup = [i.look.setup, i.look.location].filter(Boolean).join(' · ') || 'Setup not set yet';
-    let g = b.groups.find(g => g.setup === setup); if (!g) b.groups.push(g = { setup, ids: [] });
-    g.ids.push(i.id);
-  });
-  return blocks;
+/** The videos to make on a day, in her order, then grouped by outfit and setup so she changes as little as possible. */
+export function videosOn(d: Data, day: string): Video[] {
+  const key = (v: Video) => `${v.look.outfit || '~'}|${v.look.setup || '~'}|${v.look.location || '~'}`;
+  return d.videos.filter(v => v.workDate === day && v.status !== 'cancelled')
+    .sort((a, b) => (a.filmOrder ?? 1e9) - (b.filmOrder ?? 1e9) || key(a).localeCompare(key(b)) || (a.added ?? 0) - (b.added ?? 0));
 }
-/** The run of show, rebuilt when the set of videos or their outfit/setup changes; otherwise her order stands. */
-export function currentRos(d: Data): Block[] {
-  const fresh = buildRos(d);
-  if (!d.ros) return fresh;
-  const sig = (bs: Block[]) => bs.map(b => b.outfit + ':' + b.groups.map(g => g.setup + '=' + [...g.ids].sort().join(',')).join('|')).sort().join('/');
-  return sig(fresh) === sig(d.ros) ? d.ros : fresh;
+/** Work dates with something on them, from today on, soonest first. */
+export function workDays(d: Data): string[] {
+  const t = today();
+  return [...new Set(d.videos.filter(v => v.workDate && v.workDate >= t && v.status !== 'cancelled').map(v => v.workDate!))].sort();
 }
+export const dayLabel = (day: string) => (day === today() ? `Today, ${md(day)}` : wmd(day));

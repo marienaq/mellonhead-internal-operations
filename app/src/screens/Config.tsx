@@ -1,11 +1,9 @@
 import { useState } from 'react';
 import type { Data, InnerWorld, OptKey, Persona } from '../lib/types';
-import { addDays, DEFAULT_FILM_WEEKDAY, filmDate, fmtDate, md, wmd } from '../lib/dates';
-import { addVersion, LOCK, personaWants, PERSONAS, TARGET_LABEL } from '../lib/logic';
-import { checkWeek, getUi, setUi, toast, update, useStore } from '../lib/store';
+import { addDays, fmtDate, md } from '../lib/dates';
+import { addVersion, DIFFICULTY_TEXT, FUNNEL, LOCK, personaWants, PERSONAS, targetLabel } from '../lib/logic';
+import { getUi, setUi, toast, update, useStore } from '../lib/store';
 import { Band, Icon, ProtoBar, asset } from '../components/ui';
-
-const FILM_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
 
 type CfgKey = 'throughline' | 'mission' | 'person' | 'vibe' | 'advice' | 'gutQuestion';
 const CFG_LABEL: Record<CfgKey, string> = { throughline: 'Through-line', mission: 'Mission', person: 'The person', vibe: 'Voice: vibe', advice: 'Voice: advice', gutQuestion: 'Gut check: the question' };
@@ -59,16 +57,27 @@ function Chips({ d, k }: { d: Data; k: OptKey }) {
   </>;
 }
 
+/* Difficulty per format (#60): 1 could do it half asleep, 5 dread it. A video's difficulty comes from its format. */
+function DifficultyRow({ d, f }: { d: Data; f: string }) {
+  const v = d.difficulty[f];
+  const set = (nv: number) => {
+    if (nv < 1 || nv > 5) return;
+    update(dd => { const from = dd.difficulty[f]; dd.difficulty = { ...dd.difficulty, [f]: nv }; addVersion(dd, 'Difficulty changed', { field: `Difficulty: ${f}`, from: from ? String(from) : 'not set', to: String(nv) }); });
+  };
+  return <div className="range-row"><span className="lab">{f}<small>{v ? DIFFICULTY_TEXT[v] : 'not rated yet'}</small></span>
+    <span className="stepper"><button aria-label={`Lower ${f}`} onClick={() => set((v ?? 3) - 1)}>−</button><output className="num">{v ?? '–'}</output><button aria-label={`Raise ${f}`} onClick={() => set((v ?? 2) + 1)}>+</button></span></div>;
+}
+
 function RangeRow({ d, k }: { d: Data; k: string }) {
   const [lo, hi] = d.targets[k]; const lock = LOCK[k]; const win = k.startsWith('pillar') ? 14 : 7;
   const step = (end: 'lo' | 'hi', delta: number) => {
     const r = d.targets[k]; const idx = end === 'lo' ? 0 : 1; const nv = r[idx] + delta;
     if (nv < 0 || nv > 14 || (idx === 0 && nv > r[1]) || (idx === 1 && nv < r[0])) return;
-    update(dd => { const from = `${r[0]} to ${r[1]}`; dd.targets[k][idx] = nv; addVersion(dd, 'Mix ranges changed', { field: TARGET_LABEL[k], from, to: `${dd.targets[k][0]} to ${dd.targets[k][1]}` }); });
+    update(dd => { const from = `${r[0]} to ${r[1]}`; dd.targets[k][idx] = nv; addVersion(dd, 'Mix ranges changed', { field: targetLabel(k), from, to: `${dd.targets[k][0]} to ${dd.targets[k][1]}` }); });
   };
   const Step = ({ end, v }: { end: 'lo' | 'hi'; v: number }) => <span className="stepper"><button aria-label={`Lower ${end === 'lo' ? 'minimum' : 'maximum'}`} onClick={() => step(end, -1)}>−</button><output className="num">{v}</output><button aria-label={`Raise ${end === 'lo' ? 'minimum' : 'maximum'}`} onClick={() => step(end, 1)}>+</button></span>;
-  const grp = ({ type: 'Type', pillar: 'Pillar' } as Record<string, string>)[k.split('.')[0]] || '';
-  return <div className="range-row"><span className="lab">{TARGET_LABEL[k]}<small>{grp} {win} days</small></span>
+  const grp = ({ type: 'Type', pillar: 'Pillar', format: 'Format', difficulty: 'Difficulty', funnel: 'Funnel' } as Record<string, string>)[k.split('.')[0]] || '';
+  return <div className="range-row"><span className="lab">{targetLabel(k)}<small>{grp} {win} days</small></span>
     <span style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
       {lock === 'min' ? <><span className="to">at most</span><Step end="hi" v={hi} /></> : lock === 'max' ? <><span className="to">at least</span><Step end="lo" v={lo} /></> : <><Step end="lo" v={lo} /><span className="to">to</span><Step end="hi" v={hi} /></>}
     </span></div>;
@@ -78,7 +87,7 @@ export function ConfigScreen() {
   const { data: d, ui, mode } = useStore();
   const cur = d.versions[0];
   const next = addDays(d.config.lastCheckin, d.config.cadenceWeeks * 7);
-  const lists: [OptKey, string, string][] = [['feeling', 'Feelings', 'each video names one'], ['style', 'Content styles', ''], ['series', 'Series', 'ideas pick from this list'], ['onCamera', 'On-camera setups', ''], ['voice', 'Voices and characters', ''], ['cta', 'Calls to action', ''], ['hookFormat', 'Hook formats', ''], ['channel', 'Channels', 'ideas pick any']];
+  const lists: [OptKey, string, string][] = [['format', 'Formats', 'each video is one'], ['action', 'Actions', 'what you hope the viewer does'], ['feeling', 'Feelings', 'each video names one'], ['style', 'Content styles', ''], ['series', 'Series', 'videos pick from this list'], ['voice', 'Voices and characters', ''], ['hookFormat', 'Hook formats', ''], ['channel', 'Channels', 'videos pick any']];
   const jump = (id: string) => (e: React.MouseEvent) => { e.preventDefault(); document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
   const cadence = (delta: number) => { const v = d.config.cadenceWeeks + delta; if (v < 1 || v > 26) return; update(dd => { const from = dd.config.cadenceWeeks; dd.config.cadenceWeeks = v; addVersion(dd, 'Check-in cadence changed', { field: 'Check-in cadence', from: `every ${from} weeks`, to: `every ${v} weeks` }); }); };
   return <>
@@ -87,7 +96,7 @@ export function ConfigScreen() {
     <header className="screen-head"><div><p className="eyebrow">Read by every agent</p><h1>Config</h1></div><span className="tag">version {cur.n} · {md(cur.date)}</span></header>
     <div className="card agent-note"><img className="felt-c" src={asset('griz')} alt="Griz the felt bear" /><p><strong>Every agent reads this</strong><span className="muted">Each change saves as a new version, so you can see what the plan was when a video was made.</span></p></div>
     <nav className="jump" aria-label="Config sections" style={{ marginTop: 16 }}>
-      {[['cfg-positioning', 'Positioning'], ['cfg-lists', 'Option lists'], ['cfg-ranges', 'Mix ranges'], ['cfg-film', 'Film day'], ['cfg-checkin', 'Check-in'], ['cfg-history', 'History'], ...(mode === 'local' ? [['cfg-proto', 'Prototype']] : [])].map(([id, l]) => <a key={id} href={'#' + id} onClick={jump(id)}>{l}</a>)}
+      {[['cfg-positioning', 'Positioning'], ['cfg-lists', 'Option lists'], ['cfg-difficulty', 'Difficulty'], ['cfg-ranges', 'Mix ranges'], ['cfg-checkin', 'Check-in'], ['cfg-history', 'History'], ...(mode === 'local' ? [['cfg-proto', 'Prototype']] : [])].map(([id, l]) => <a key={id} href={'#' + id} onClick={jump(id)}>{l}</a>)}
     </nav>
 
     <section className="section" id="cfg-positioning"><h2>Positioning</h2>
@@ -120,17 +129,15 @@ export function ConfigScreen() {
       <div className="card cfg">{lists.map(([k, l, s]) => <div className="cfg-item" key={k}><span className="k">{l} <span className="count-pill num">{d.opts[k].length}</span>{s && <span className="muted" style={{ textTransform: 'none', letterSpacing: 0, fontWeight: 500, marginLeft: 'auto' }}>{s}</span>}</span><Chips d={d} k={k} /></div>)}</div>
     </section>
 
-    <section className="section" id="cfg-ranges"><h2>Mix ranges</h2>
-      <div className="card cfg">{Object.keys(d.targets).map(k => <RangeRow key={k} d={d} k={k} />)}</div>
-      <p className="muted small">Same ranges as the meters on Plan week. Drag there or step here.</p>
+    <section className="section" id="cfg-difficulty"><h2>Difficulty</h2>
+      <p className="muted small" style={{ marginTop: -4 }}>One per format, 1 (could do it half asleep) to 5 (dread it). Lower one as it gets easier.</p>
+      <div className="card cfg">{d.opts.format.map(f => <DifficultyRow key={f} d={d} f={f} />)}</div>
+      <p className="muted small">Actions set the funnel stage: {Object.entries(FUNNEL).map(([a, f]) => `${a} ${f}`).join(' · ')}.</p>
     </section>
 
-    <section className="section" id="cfg-film"><h2>Film day</h2>
-      <div className="card cfg"><div className="range-row"><span className="lab">You film on<small>This week that's {wmd(filmDate(d.config.filmWeekday))}</small></span>
-        <span className="seg" role="group" aria-label="Film day">{['Mon', 'Tue', 'Wed', 'Thu', 'Fri'].map((l, k) => {
-          const n = k + 1, cur = d.config.filmWeekday ?? DEFAULT_FILM_WEEKDAY;
-          return <button key={l} aria-pressed={cur === n} onClick={() => { if (cur === n) return; update(dd => { dd.config.filmWeekday = n; addVersion(dd, 'Film day changed', { field: 'Film day', from: FILM_NAMES[cur - 1], to: FILM_NAMES[n - 1] }); }); checkWeek(); }}>{l}</button>;
-        })}</span></div></div>
+    <section className="section" id="cfg-ranges"><h2>Mix ranges</h2>
+      <div className="card cfg">{Object.keys(d.targets).map(k => <RangeRow key={k} d={d} k={k} />)}</div>
+      <p className="muted small">Kept for the new pick-next algorithm. Nothing counts against them on screen until then.</p>
     </section>
 
     <section className="section" id="cfg-checkin"><h2>Check-in cadence</h2>

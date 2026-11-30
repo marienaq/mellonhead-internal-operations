@@ -3,8 +3,9 @@
  * the story bank from story-bank.md. Missing fields are filled in and marked drafted.
  * Privacy: no client names, client file paths or keys. Client stories stay blinded.
  * Past weeks (Nov 9, Nov 16) are example rows until the real history is migrated (stage E). */
-import { DEFAULT_CHANNELS, type Beat, type Data, type Hook, type Idea, type Look, type ScriptLine } from './types';
-import { CUR_WEEK } from './dates';
+import { DEFAULT_CHANNELS, type Beat, type Data, type Hook, type Look, type ScriptLine } from './types';
+import { addDays, mondayOf, today } from './dates';
+import { splitLegacy, type LegacyIdea as Idea } from './legacy';
 
 const H = (spoken: string, onscreen: string, frame: string, format: string, payoff: string, rec = false): Hook => ({ spoken, onscreen, frame, format, payoff, rec });
 const L = (setup: string, outfit: string, location: string, props: string, edit: string): Look => ({ setup, outfit, location, props, edit });
@@ -24,6 +25,8 @@ const past = (id: string, title: string, pillar: string, type: string, week: str
   mk({ id, title, pillar, type, week, postDate, status: 'scheduled', past: true });
 
 const WA = 'workplace-advice/stories/';
+/** The seed's "this week": the Monday of today's week. */
+const CUR_WEEK = mondayOf(today());
 
 function ideas(): Idea[] {
   return [
@@ -308,9 +311,12 @@ function ideas(): Idea[] {
 const T = (short: string, text: string, pillar: string, onCamera = 'ready') => ({ short, text, pillar, onCamera });
 
 export function seed(): Data {
+  // Written one idea per video, as the data was before 11/28; split the same way the database was.
+  const { ideas: is, videos } = splitLegacy(ideas(), w => addDays(w, 2));
   return {
-    schema: 2,
-    ideas: ideas(),
+    schema: 3,
+    ideas: is,
+    videos,
     takes: {
       1: T('do it scared', "Yes, it's scary and uncomfortable. Grieve, then get started. Do it scared.", 'Grounded, Messy'),
       2: T('guidance, not just policies', 'Everyone says "put a human in the loop." People need guidance, not just policies.', 'Messy'),
@@ -354,10 +360,10 @@ export function seed(): Data {
       type: ['authority', 'storyline', 'personality', 'follow the signal'],
       feeling: ['empowered', 'seen', 'inspired', 'motivated', 'cheeky', 'curious', 'optimistic'],
       style: ['listicle', 'AI-ITA', 'workplace advice', 'Old Tech Panics', 'Tales From Tech Support', 'documenting my work', 'show and tell', 'hot take', 'skit', 'felt-world story', 'long-form cut'],
-      onCamera: ['talking head', 'skit', 'show and tell', 'felt world', 'outdoors', 'narrator'],
+      format: ['talking to camera', 'voiceover/vlog', 'b-roll clip', 'carousel', 'static', 'skit'],
       voice: ['Mariena', 'narrator', 'AI voice (felt character)'],
       harmHelp: ['harm', 'help', 'neutral'],
-      cta: ['none', 'follow', 'Mellonmail', 'resource landing page', 'GitHub link', 'comment question'],
+      action: ['view', 'share', 'follow', 'save or comment', 'lead', 'purchase'],
       hookFormat: ['question', 'bold claim', 'story in motion', 'reframe', 'visual reveal', 'stakes'],
       series: ['Workplace advice', 'AI-ITA', 'Tales From Tech Support', 'Old Tech Panics', 'Unfolding now: the agent course'],
       safety: ['blinded', 'clear'],
@@ -365,7 +371,7 @@ export function seed(): Data {
     },
     retired: {
       type: [], feeling: ['understood', 'called out', 'laughed', 'validated', 'hopeful', 'proud'],
-      style: ['my own ideas'], onCamera: [], voice: [], harmHelp: [], cta: [], hookFormat: [], series: ['Chatbot Court'], safety: [], channel: [],
+      style: ['my own ideas'], format: [], voice: [], harmHelp: [], action: [], hookFormat: [], series: ['Chatbot Court'], safety: [], channel: [],
     },
     pillars: [
       { name: 'Value', color: 'var(--forest)', desc: 'Programs that build AI capability and drive business results. My programs in the wild live here, often as a series.', carries: 'Programs where teams shape it themselves' },
@@ -392,12 +398,10 @@ export function seed(): Data {
       'type.authority': [3, 3], 'type.storyline': [2, 2], 'type.personality': [1, 1], 'type.follow the signal': [1, 1],
       'pillar.Value': [4, 6], 'pillar.Messy': [3, 5], 'pillar.Building': [2, 4], 'pillar.Perspective': [1, 3], 'pillar.Grounded': [1, 2],
       'style.each': [0, 2], 'style.others': [0, 2], 'style.series': [1, 7],
-      'camera.talking': [4, 5], 'hh.gap': [0, 1], 'cta.with': [0, 2], 'feeling.each': [0, 3],
+      'hh.gap': [0, 1], 'feeling.each': [0, 3],
+      'format.talking to camera': [4, 5], 'format.skit': [1, 1], 'difficulty.5': [0, 1], 'funnel.bottom': [1, 2],
     },
-    includeProposed: false,
-    locked: {},
-    filmed: {},
+    difficulty: { 'talking to camera': 1, 'voiceover/vlog': 2, 'b-roll clip': 1, carousel: 3, static: 3, skit: 5 },
     prepDone: {},
-    ros: null,
   };
 }

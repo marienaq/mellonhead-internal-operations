@@ -3,11 +3,11 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { canon, makeSyncer, rowsOf, type Stamps } from '../src/lib/remote';
 import { seed } from '../src/lib/seed';
-import { addStory } from '../src/lib/logic';
+import { addStory, addVideo } from '../src/lib/logic';
 import type { Data } from '../src/lib/types';
 
 type Row = Record<string, any>;
-const PK: Record<string, string> = { ideas: 'id', takes: 'n', stories: 'key', weeks: 'week', prefs: 'id', config_versions: 'n' };
+const PK: Record<string, string> = { ideas: 'id', videos: 'id', takes: 'n', stories: 'key', config_versions: 'n' };
 
 /* ---------- A tiny fake of the parts of supabase-js the syncer uses ---------- */
 class FakeDb {
@@ -65,8 +65,8 @@ class Query implements PromiseLike<any> {
 /* ---------- Setup ---------- */
 function freshDb(d: Data) {
   const db = new FakeDb(); const r = rowsOf(d);
-  const stamps: Stamps = { ideas: {}, takes: {}, stories: {}, weeks: {}, prefs: {} };
-  for (const t of ['ideas', 'takes', 'stories', 'weeks', 'prefs'] as const)
+  const stamps: Stamps = { ideas: {}, videos: {}, takes: {}, stories: {} };
+  for (const t of ['ideas', 'videos', 'takes', 'stories'] as const)
     for (const [k, row] of Object.entries(r[t])) { const s = db.stamp(); db.t(t).set(k, { ...structuredClone(row), updated_at: s }); stamps[t][k] = s; }
   const top = d.versions[0];
   db.t('config_versions').set(String(top.n), { n: top.n, label: top.label, changes: top.changes, snapshot: structuredClone(r.snapshot), created_at: '2026-11-20' });
@@ -96,16 +96,20 @@ let failures = 0;
 function check(name: string, ok: boolean, detail = '') { console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : '  ' + detail}`); if (!ok) failures++; }
 
 const base = seed();
-const id = base.ideas.find(i => !i.past && i.prep.length >= 2)!.id;
+/** A video with prep, and its idea. Idea fields are written to the idea's row, making fields to the video's. */
+const vid = base.videos.find(v => v.prep.length >= 2)!.id;
+const id = base.videos.find(v => v.id === vid)!.ideaId;
 const idea = (db: FakeDb) => db.t('ideas').get(id)!;
+const video = (db: FakeDb) => db.t('videos').get(vid)!;
+const V = (x: Data) => x.videos.find(v => v.id === vid)!;
 
 /* ---------- Tests ---------- */
 { // 1. Different fields of one idea, from two devices at once: both kept, the second one told to reload.
   const { db, stamps } = freshDb(base); const a = device(base, stamps, db), b = device(base, stamps, db);
   a.change(x => { x.ideas.find(i => i.id === id)!.harmHelp = 'neutral'; });
-  b.change(x => { x.ideas.find(i => i.id === id)!.cta = 'follow'; });
+  b.change(x => { x.ideas.find(i => i.id === id)!.pillar = 'Grounded'; });
   await settle(a, b);
-  check('different fields: both kept', idea(db).harm_help === 'neutral' && idea(db).cta === 'follow', JSON.stringify([idea(db).harm_help, idea(db).cta]));
+  check('different fields: both kept', idea(db).harm_help === 'neutral' && idea(db).pillar === 'Grounded', JSON.stringify([idea(db).harm_help, idea(db).pillar]));
   check('different fields: no clash reported', [...a.log.conflicts, ...b.log.conflicts].every(c => c === null), JSON.stringify([a.log.conflicts, b.log.conflicts]));
   check('different fields: the second device reloads', a.log.conflicts.length + b.log.conflicts.length === 1);
 }
@@ -120,10 +124,10 @@ const idea = (db: FakeDb) => db.t('ideas').get(id)!;
 }
 { // 3. Prep ticks on two devices: both ticks kept.
   const { db, stamps } = freshDb(base); const a = device(base, stamps, db), b = device(base, stamps, db);
-  a.change(x => { x.prepDone[`${id}:0`] = true; });
-  b.change(x => { x.prepDone[`${id}:1`] = true; });
+  a.change(x => { x.prepDone[`${vid}:0`] = true; });
+  b.change(x => { x.prepDone[`${vid}:1`] = true; });
   await settle(a, b);
-  check('prep ticks merge', JSON.stringify(idea(db).prep_done) === '[0,1]', JSON.stringify(idea(db).prep_done));
+  check('prep ticks merge', JSON.stringify(video(db).prep_done) === '[0,1]', JSON.stringify(video(db).prep_done));
   check('prep ticks: no clash', [...a.log.conflicts, ...b.log.conflicts].every(c => c === null));
 }
 { // 4. Notes from two places: both kept.
@@ -137,13 +141,13 @@ const idea = (db: FakeDb) => db.t('ideas').get(id)!;
 { // 5. A failed save is kept and retried; the syncer is not idle meanwhile (so a refresh can't wipe it).
   const { db, stamps } = freshDb(base); const a = device(base, stamps, db);
   db.failNext = 1;
-  a.change(x => { x.ideas.find(i => i.id === id)!.feeling = 'cheeky'; });
+  a.change(x => { V(x).feeling = 'cheeky'; });
   await sleep(700);
   check('failed save: error shown', a.log.errors.length === 1, JSON.stringify(a.log.errors));
   check('failed save: not idle while unsaved', !a.s.idle());
   await sleep(8600);
   await settle(a);
-  check('failed save: retried and saved', idea(db).feeling === 'cheeky' && a.s.idle(), String(idea(db).feeling));
+  check('failed save: retried and saved', video(db).feeling === 'cheeky' && a.s.idle(), String(video(db).feeling));
 }
 { // 6. Two devices add a take at once: the second is renumbered, nothing overwritten, its idea follows.
   const { db, stamps } = freshDb(base); const a = device(base, stamps, db), b = device(base, stamps, db);
@@ -178,9 +182,9 @@ const idea = (db: FakeDb) => db.t('ideas').get(id)!;
 }
 { // 9. Jsonb comes back from Postgres with its keys reordered: no phantom changes.
   const { db, stamps } = freshDb(base);
-  for (const r of db.t('ideas').values()) r.look = Object.fromEntries(Object.entries(r.look as Row).reverse());
+  for (const r of db.t('videos').values()) r.look = Object.fromEntries(Object.entries(r.look as Row).reverse());
   const a = device(base, stamps, db);
-  a.change(x => { x.ideas.find(i => i.id === id)!.look = Object.fromEntries(Object.entries(x.ideas.find(i => i.id === id)!.look).reverse()) as Data['ideas'][number]['look']; });
+  a.change(x => { V(x).look = Object.fromEntries(Object.entries(V(x).look).reverse()) as Data['videos'][number]['look']; });
   const before = db.clock;
   await settle(a);
   check('key order: no write', db.clock === before, `${db.clock - before} writes`);
@@ -188,24 +192,24 @@ const idea = (db: FakeDb) => db.t('ideas').get(id)!;
 
 { // 10. (review A) After a merge, her next edit to the same row must not undo the other side's change.
   const { db, stamps } = freshDb(base); const a = device(base, stamps, db), agent = device(base, stamps, db);
-  agent.change(x => { x.ideas.find(i => i.id === id)!.slate = 'AGENT'; x.prepDone[`${id}:1`] = true; });
+  agent.change(x => { V(x).slate = 'AGENT'; x.prepDone[`${vid}:1`] = true; });
   await settle(agent);
-  a.change(x => { x.ideas.find(i => i.id === id)!.title = 'first edit'; });
+  a.change(x => { V(x).label = 'first edit'; });
   await settle(a);
-  a.change(x => { x.ideas.find(i => i.id === id)!.title = 'second edit'; });
+  a.change(x => { V(x).label = 'second edit'; });
   await settle(a);
-  check('after merge: other side kept on her next edit', idea(db).slate === 'AGENT' && JSON.stringify(idea(db).prep_done) === '[1]' && idea(db).title === 'second edit', JSON.stringify([idea(db).slate, idea(db).prep_done, idea(db).title]));
-  a.change(x => { x.prepDone[`${id}:0`] = true; });
+  check('after merge: other side kept on her next edit', video(db).slate === 'AGENT' && JSON.stringify(video(db).prep_done) === '[1]' && video(db).label === 'second edit', JSON.stringify([video(db).slate, video(db).prep_done, video(db).label]));
+  a.change(x => { x.prepDone[`${vid}:0`] = true; });
   await settle(a);
-  check('after merge: her later tick merges too', JSON.stringify(idea(db).prep_done) === '[0,1]', JSON.stringify(idea(db).prep_done));
+  check('after merge: her later tick merges too', JSON.stringify(video(db).prep_done) === '[0,1]', JSON.stringify(video(db).prep_done));
 }
 { // 10b. After a merge, if she then changes the very field the other side changed, she's told.
   const { db, stamps } = freshDb(base); const a = device(base, stamps, db), agent = device(base, stamps, db);
-  agent.change(x => { x.ideas.find(i => i.id === id)!.slate = 'AGENT'; });
+  agent.change(x => { V(x).slate = 'AGENT'; });
   await settle(agent);
-  a.change(x => { x.ideas.find(i => i.id === id)!.title = 'edit'; });
+  a.change(x => { V(x).label = 'edit'; });
   await settle(a);
-  a.change(x => { x.ideas.find(i => i.id === id)!.slate = 'MINE'; });
+  a.change(x => { V(x).slate = 'MINE'; });
   await settle(a);
   check('after merge: clash on the same field is reported', a.log.conflicts.some(c => typeof c === 'string'), JSON.stringify(a.log.conflicts));
 }
@@ -311,7 +315,7 @@ const idea = (db: FakeDb) => db.t('ideas').get(id)!;
 }
 { // 19. (step 2 review 1) A row the database refuses is reported and skipped; the rest still save, nothing retries forever.
   const { db, stamps } = freshDb(base); const a = device(base, stamps, db);
-  const other = base.ideas.find(i => !i.past && i.id !== id)!.id;
+  const other = base.ideas.find(i => i.id !== id)!.id;
   db.reject = (t, r) => t === 'ideas' && r.id === id && r.title === 'BAD';
   a.change(x => { x.ideas.find(i => i.id === id)!.title = 'BAD'; x.ideas.find(i => i.id === other)!.title = 'GOOD'; x.config.mission = 'saved too'; x.versions.unshift({ n: 99, date: '', label: 'm', changes: [], key: 'm1' }); });
   await settle(a);
@@ -321,17 +325,18 @@ const idea = (db: FakeDb) => db.t('ideas').get(id)!;
 }
 { // 20. Channels and links merge item by item: phone adds LinkedIn while the laptop adds a link and YouTube.
   const { db, stamps } = freshDb(base); const a = device(base, stamps, db), b = device(base, stamps, db);
-  a.change(x => { const i = x.ideas.find(i => i.id === id)!; i.channels = [...i.channels, 'LinkedIn']; });
-  b.change(x => { const i = x.ideas.find(i => i.id === id)!; i.channels = [...i.channels, 'YouTube']; i.links = [...i.links, { label: 'Card', url: 'a/b.md' }]; });
+  const links0 = idea(db).links.length;
+  a.change(x => { const v = V(x); v.channels = [...v.channels, 'LinkedIn']; });
+  b.change(x => { const v = V(x); v.channels = [...v.channels, 'YouTube']; const i = x.ideas.find(i => i.id === id)!; i.links = [...i.links, { label: 'Card', url: 'a/b.md' }]; });
   await settle(a, b);
-  const r = idea(db);
-  check('channels and links: both sides kept', r.channels.includes('LinkedIn') && r.channels.includes('YouTube') && r.links.length === 1, JSON.stringify([r.channels, r.links]));
+  const r = video(db);
+  check('channels and links: both sides kept', r.channels.includes('LinkedIn') && r.channels.includes('YouTube') && idea(db).links.length === links0 + 1, JSON.stringify([r.channels, idea(db).links]));
 }
 
 { // 21. (round 2, L1) A new idea the database refuses, then undone before the reload: nothing jams.
   const { db, stamps } = freshDb(base); const a = device(base, stamps, db);
   db.reject = (t, r) => t === 'ideas' && r.title === 'REFUSED';
-  const nu = structuredClone(base.ideas.find(i => !i.past)!); nu.id = 'new-refused'; nu.title = 'REFUSED';
+  const nu = structuredClone(base.ideas[0]); nu.id = 'new-refused'; nu.title = 'REFUSED';
   a.change(x => { x.ideas.push(nu); });
   await settle(a);
   a.change(x => { x.ideas = x.ideas.filter(i => i.id !== 'new-refused'); x.config.mission = 'after undo'; x.versions.unshift({ n: 99, date: '', label: 'u', changes: [], key: 'u1' }); });
@@ -366,31 +371,31 @@ const idea = (db: FakeDb) => db.t('ideas').get(id)!;
 }
 { // 24. (step 3 review) An agent sets the outfit while she edits the setup: both kept.
   const { db, stamps } = freshDb(base); const a = device(base, stamps, db);
-  const row = db.t('ideas').get(id)!; row.look = { ...row.look, outfit: 'green sweater' }; row.updated_at = db.stamp();
-  a.change(x => { const i = x.ideas.find(i => i.id === id)!; i.look = { ...i.look, setup: 'desk' }; });
+  const row = db.t('videos').get(vid)!; row.look = { ...row.look, outfit: 'green sweater' }; row.updated_at = db.stamp();
+  a.change(x => { const v = V(x); v.look = { ...v.look, setup: 'desk' }; });
   await settle(a);
-  const r = idea(db);
+  const r = video(db);
   check('look: both keys kept', r.look.outfit === 'green sweater' && r.look.setup === 'desk', JSON.stringify(r.look));
   check('look: no clash reported', !a.log.conflicts.some(c => c), JSON.stringify(a.log.conflicts));
 }
 
 { // 25. (story review M3) New hooks land from the backend while she picks from the old list: the pick is dropped, she's told.
-  const d0 = structuredClone(base); const i0 = d0.ideas.find(i => i.id === id)!; i0.hooks = [{ spoken: 'old A', onscreen: '', frame: '', format: 'question', payoff: '', rec: false }, { spoken: 'old B', onscreen: '', frame: '', format: 'question', payoff: '', rec: false }]; i0.chosen = null;
+  const d0 = structuredClone(base); const i0 = V(d0); i0.hooks = [{ spoken: 'old A', onscreen: '', frame: '', format: 'question', payoff: '', rec: false }, { spoken: 'old B', onscreen: '', frame: '', format: 'question', payoff: '', rec: false }]; i0.chosen = null;
   const { db, stamps } = freshDb(d0); const a = device(d0, stamps, db);
-  const row = db.t('ideas').get(id)!; row.hooks = [{ spoken: 'new A', onscreen: '', frame: '', format: 'stakes', payoff: '', rec: true }]; row.chosen = null; row.updated_at = db.stamp();
-  a.change(x => { x.ideas.find(i => i.id === id)!.chosen = 1; });
+  const row = db.t('videos').get(vid)!; row.hooks = [{ spoken: 'new A', onscreen: '', frame: '', format: 'stakes', payoff: '', rec: true }]; row.chosen = null; row.updated_at = db.stamp();
+  a.change(x => { V(x).chosen = 1; });
   await settle(a);
-  const r = idea(db);
+  const r = video(db);
   check('stale pick: not written', r.chosen === null && r.hooks[0].spoken === 'new A', JSON.stringify({ chosen: r.chosen, h: r.hooks[0].spoken }));
   check('stale pick: she is told', a.log.errors.some(e => /hooks changed while you picked/.test(e)), JSON.stringify(a.log.errors));
 }
 { // 26. Hooks unchanged elsewhere: her pick saves as usual, even when another column changed.
-  const d0 = structuredClone(base); const i0 = d0.ideas.find(i => i.id === id)!; i0.hooks = [{ spoken: 'A', onscreen: '', frame: '', format: 'question', payoff: '', rec: false }]; i0.chosen = null;
+  const d0 = structuredClone(base); const i0 = V(d0); i0.hooks = [{ spoken: 'A', onscreen: '', frame: '', format: 'question', payoff: '', rec: false }]; i0.chosen = null;
   const { db, stamps } = freshDb(d0); const a = device(d0, stamps, db);
-  const row = db.t('ideas').get(id)!; row.title = 'changed elsewhere'; row.updated_at = db.stamp();
-  a.change(x => { x.ideas.find(i => i.id === id)!.chosen = 0; });
+  const row = db.t('videos').get(vid)!; row.label = 'changed elsewhere'; row.updated_at = db.stamp();
+  a.change(x => { V(x).chosen = 0; });
   await settle(a);
-  check('fresh pick: saved', idea(db).chosen === '0', String(idea(db).chosen));
+  check('fresh pick: saved', video(db).chosen === '0', String(video(db).chosen));
 }
 
 { // 27. A story added from the idea's story picker: saved to the bank (blinded) and picked for the idea.
@@ -402,6 +407,44 @@ const idea = (db: FakeDb) => db.t('ideas').get(id)!;
   check('new story: saved, blinded', !!st && st.title === 'The vendor demo that went sideways' && st.on_camera === 'blinded', JSON.stringify(st));
   check('new story: picked for the idea', idea(db).story_key === key && a.log.errors.length === 0, JSON.stringify({ sk: idea(db).story_key, e: a.log.errors }));
   check('new story: key is readable and unique', /^the-vendor-demo-that-went-sideways-[a-z0-9]{1,4}$/.test(key), key);
+}
+
+{ // 28. (ideas and videos) A new idea and its first video in one change: the idea is written first, then the video.
+  const { db, stamps } = freshDb(base); const a = device(base, stamps, db);
+  const order: string[] = [];
+  const from = db.from.bind(db); db.from = (n: string) => { order.push(n); return from(n); };
+  a.change(x => {
+    x.ideas.push({ ...structuredClone(x.ideas[0]), id: 'brand-new', title: 'Brand new', status: 'accepted', notes: [] });
+    addVideo(x, 'brand-new', 'carousel');
+  });
+  await settle(a);
+  const v = [...db.t('videos').values()].find(r => r.idea_id === 'brand-new');
+  check('new idea + video: both saved', !!db.t('ideas').get('brand-new') && v?.format === 'carousel' && v?.idea_id === 'brand-new' && v?.status === 'backlog', JSON.stringify(v));
+  check('new idea + video: the idea goes first', order.indexOf('ideas') > -1 && order.lastIndexOf('ideas') < order.indexOf('videos'), order.join(','));
+}
+{ // 29. Difficulty merges per format: she lowers skit while another device rates a new format.
+  const { db, stamps } = freshDb(base); const a = device(base, stamps, db), b = device(base, stamps, db);
+  a.change(x => { x.difficulty = { ...x.difficulty, skit: 4 }; x.versions.unshift({ n: 99, date: '', label: 'skit', changes: [], key: 'd1' }); });
+  await settle(a);
+  b.change(x => { x.difficulty = { ...x.difficulty, 'live stream': 4 }; x.versions.unshift({ n: 99, date: '', label: 'live', changes: [], key: 'd2' }); });
+  await settle(b);
+  const top = [...db.t('config_versions').values()].sort((p, q) => q.n - p.n)[0];
+  check('difficulty: both kept in the newest version', top.snapshot.difficulty.skit === 4 && top.snapshot.difficulty['live stream'] === 4 && top.snapshot.difficulty['talking to camera'] === 1, JSON.stringify(top.snapshot.difficulty));
+}
+
+{ // 30. (review H1) A new video whose id is already in the database (an archived row this tab never loaded):
+  // refused, never merged into the old row (which would revive it).
+  const { db, stamps } = freshDb(base); const a = device(base, stamps, db);
+  db.t('videos').set('old-one', { id: 'old-one', idea_id: id, status: 'cancelled', format: 'static', archived: true, updated_at: db.stamp() });
+  a.change(x => { const v = addVideo(x, id, 'skit'); x.videos = x.videos.map(y => (y === v ? { ...v, id: 'old-one' } : y)); });
+  await settle(a);
+  const r = db.t('videos').get('old-one')!;
+  check('reused id: the archived row stays as it was', r.archived === true && r.format === 'static', JSON.stringify(r));
+  check('reused id: reported as refused, not a clash', a.log.errors.some(e => /refused/.test(e)) && a.s.idle(), JSON.stringify(a.log));
+}
+{ // 31. addVideo ids never come from a count.
+  const x = structuredClone(base); const v1 = addVideo(x, id, 'skit'), v2 = addVideo(x, id, 'carousel');
+  check('addVideo: distinct, not <idea>-<count>', v1.id !== v2.id && v1.id.startsWith(id + '-') && !/^\d+$/.test(v1.id.slice(id.length + 1)), `${v1.id} ${v2.id}`);
 }
 
 console.log(failures ? `\n${failures} failed` : '\nAll passed');

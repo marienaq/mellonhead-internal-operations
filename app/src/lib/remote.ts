@@ -4,8 +4,7 @@
  * Only the publishable key is used here (safe in a browser: row-level security lets only MQ's login in).
  * Nothing is ever deleted: a row that disappears locally (for example, undoing "add idea") is archived. */
 import { createClient, type Session, type SupabaseClient } from '@supabase/supabase-js';
-import { DEFAULT_CHANNELS, type Block, type Data, type Idea, type Persona, type Gut } from './types';
-import { CUR_WEEK, syncWeek } from './dates';
+import { DEFAULT_CHANNELS, type Data, type Idea, type Persona, type Gut, type Video } from './types';
 
 const env = ((import.meta as unknown as { env?: Record<string, string> }).env) ?? {};
 const url = env.VITE_SUPABASE_URL as string | undefined;
@@ -14,13 +13,27 @@ export const remoteEnabled = !!(url && key);
 export const sb = remoteEnabled ? createClient(url!, key!, { db: { schema: 'content' }, auth: { persistSession: true, detectSessionInUrl: true, flowType: 'pkce' } }) : null;
 
 export async function getSession(): Promise<Session | null> { return sb ? (await sb.auth.getSession()).data.session : null; }
+/* Where she was going when asked to sign in (a link from Slack to an idea's rounds), so sign-in lands there and not
+ * on the home screen. Kept in localStorage because the emailed link can open in a new tab. Only an app route. */
+const RETURN_KEY = 'mh.returnTo';
+const SAFE_HASH = /^#[A-Za-z0-9-]+(\/[A-Za-z0-9-]+){0,2}$/; // #idea-<id>/<video>/rounds
+function rememberWhere() { try { if (SAFE_HASH.test(location.hash)) localStorage.setItem(RETURN_KEY, `${Date.now()} ${location.hash}`); } catch { /* private mode: lands on home */ } }
+export function returnToRemembered() {
+  try {
+    const [at, h] = (localStorage.getItem(RETURN_KEY) ?? '').split(' '); localStorage.removeItem(RETURN_KEY);
+    // Only a sign-in started in the last hour: an old one she never finished doesn't move her later.
+    if (h && SAFE_HASH.test(h) && Date.now() - Number(at) < 3600_000 && location.hash !== h) location.hash = h;
+  } catch { /* nothing remembered */ }
+}
 export async function sendLink(email: string) {
+  rememberWhere();
   const { error } = await sb!.auth.signInWithOtp({ email, options: { shouldCreateUser: false, emailRedirectTo: location.origin + location.pathname } });
   if (error) throw error;
 }
 /* Google sign-in through Supabase. Only an existing user can get in: sign-ups are off, and the data
  * is limited to the owner row in content.app_users. */
 export async function signInWithGoogle() {
+  rememberWhere();
   const { error } = await sb!.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.origin + location.pathname } });
   if (error) throw error;
 }
@@ -40,100 +53,91 @@ export type Stamps = Record<Table, Record<string, string>>;
 export async function loadAll(c: SupabaseClient<any, any, any> = sb as unknown as SupabaseClient<any, any, any>): Promise<Data> {
   return (await loadWithStamps(c)).data;
 }
-export async function loadWithStamps(c: SupabaseClient<any, any, any> = sb as unknown as SupabaseClient<any, any, any>, settleWeek = true): Promise<{ data: Data; stamps: Stamps }> {
-  const [ideas, takes, stories, weeks, versions, prefs] = await Promise.all([
+export async function loadWithStamps(c: SupabaseClient<any, any, any> = sb as unknown as SupabaseClient<any, any, any>): Promise<{ data: Data; stamps: Stamps }> {
+  const [ideas, videos, takes, stories, versions] = await Promise.all([
     c.from('ideas').select('*').eq('archived', false).order('created_at'),
+    c.from('videos').select('*').eq('archived', false).order('created_at'),
     c.from('takes').select('*').eq('archived', false),
     c.from('stories').select('*').eq('archived', false),
-    c.from('weeks').select('*'),
     c.from('config_versions').select('*').order('n', { ascending: false }),
-    c.from('prefs').select('*').eq('id', 1).maybeSingle(),
-  ]).then(rs => rs.map(must)) as [Row[], Row[], Row[], Row[], Row[], Row | null];
+  ]).then(rs => rs.map(must)) as [Row[], Row[], Row[], Row[], Row[]];
 
   const top = versions[0]; if (!top) throw new Error('No config found. Run the import first.');
-  const snap = top.snapshot as Pick<Data, 'opts' | 'retired' | 'pillars' | 'config' | 'targets'>;
-  // Settle the week before picking this week's run of show below. Only on the first load: a later refresh
-  // that finds a new week reloads the page instead, so nothing from last week is saved into the new one.
-  if (settleWeek) syncWeek(snap.config.filmWeekday);
+  const snap = top.snapshot as Pick<Data, 'opts' | 'retired' | 'pillars' | 'config' | 'targets'> & { difficulty?: Data['difficulty'] };
   const d: Data = {
-    schema: 2,
+    schema: 3,
     ideas: ideas.map(fromIdeaRow),
+    videos: videos.map(fromVideoRow),
     takes: Object.fromEntries(takes.map(t => [t.n as number, { short: t.short as string, text: t.text as string, pillar: t.pillar as string, onCamera: t.on_camera as string }])),
     stories: Object.fromEntries(stories.map(s => [s.key as string, { title: s.title as string, pillar: s.pillar as string, known: s.known as string, missing: s.missing as string, onCamera: s.on_camera as string }])),
-    // Configs saved before the channel list existed get the default one (config version 12 adds it for real).
-    opts: { ...snap.opts, channel: snap.opts.channel ?? [...DEFAULT_CHANNELS] }, retired: { ...snap.retired, channel: snap.retired.channel ?? [] },
-    pillars: snap.pillars, config: snap.config, targets: snap.targets,
+    // Lists a config saved before them didn't have start empty (the channel list gets the default one).
+    opts: { ...snap.opts, channel: snap.opts.channel ?? [...DEFAULT_CHANNELS], format: snap.opts.format ?? [], action: snap.opts.action ?? [] },
+    retired: { ...snap.retired, channel: snap.retired.channel ?? [], format: snap.retired.format ?? [], action: snap.retired.action ?? [] },
+    pillars: snap.pillars, config: snap.config, targets: snap.targets, difficulty: snap.difficulty ?? {},
     versions: versions.map(v => ({ n: v.n as number, date: String(v.created_at).slice(0, 10), label: v.label as string, changes: v.changes as Data['versions'][number]['changes'] })),
-    includeProposed: !!prefs?.include_proposed,
-    locked: {}, filmed: {}, prepDone: {}, ros: null,
+    prepDone: {},
   };
-  for (const i of ideas) {
-    if (i.filmed) d.filmed[i.id as string] = true;
-    for (const n of (i.prep_done as number[]) || []) d.prepDone[`${i.id}:${n}`] = true;
-  }
-  for (const w of weeks) {
-    if (w.reviewed_on) d.locked[w.week as string] = w.reviewed_on as string;
-    if (w.week === CUR_WEEK) {
-      d.ros = (w.ros as Block[] | null) ?? null;
-      for (const n of (w.general_prep_done as number[]) || []) d.prepDone[`gen:${n}`] = true;
-    }
-  }
-  const stamps: Stamps = { ideas: {}, takes: {}, stories: {}, weeks: {}, prefs: {} };
+  for (const v of videos) for (const n of (v.prep_done as number[]) || []) d.prepDone[`${v.id}:${n}`] = true;
+  const stamps: Stamps = { ideas: {}, videos: {}, takes: {}, stories: {} };
   for (const r of ideas) stamps.ideas[r.id as string] = r.updated_at as string;
+  for (const r of videos) stamps.videos[r.id as string] = r.updated_at as string;
   for (const r of takes) stamps.takes[String(r.n)] = r.updated_at as string;
   for (const r of stories) stamps.stories[r.key as string] = r.updated_at as string;
-  for (const r of weeks) stamps.weeks[r.week as string] = r.updated_at as string;
-  if (prefs) stamps.prefs['1'] = prefs.updated_at as string;
   return { data: d, stamps };
 }
 
 function fromIdeaRow(r: Row): Idea {
+  return {
+    id: r.id as string, title: r.title as string, status: r.status as Idea['status'],
+    summary: r.summary as string, pillar: r.pillar as string, harmHelp: r.harm_help as string,
+    take: r.take_n as number | null, story: r.story_key as string | null, noStory: !!r.no_story,
+    links: (r.links as Idea['links'] | undefined) ?? [], safety: r.safety as Idea['safety'], origin: r.origin as Idea['origin'], brief: r.brief as string,
+    sourceLink: r.source_url ? { label: (r.source_label as string) || (r.source_url as string), url: r.source_url as string } : null,
+    notes: r.notes as Idea['notes'], drafted: r.drafted as string[],
+    rejectNote: (r.reject_note as string) || undefined, added: Date.parse(r.created_at as string),
+  };
+}
+
+function fromVideoRow(r: Row): Video {
   const chosen = r.chosen === null ? null : r.chosen === 'own' ? 'own' : Number(r.chosen);
   return {
-    id: r.id as string, title: r.title as string, status: r.status as Idea['status'], week: r.week as string | null, postDate: r.post_date as string | null,
-    summary: r.summary as string, pillar: r.pillar as string, type: r.type as string, style: r.style as string, onCamera: r.on_camera as string,
-    voice: r.voice as string, feeling: r.feeling as string, harmHelp: r.harm_help as string, cta: r.cta as string, ctaLink: (r.cta_link as string) || undefined,
-    take: r.take_n as number | null, story: r.story_key as string | null, series: r.series as string, ep: r.ep as number | null,
-    noStory: !!r.no_story, channels: (r.channels as string[] | undefined) ?? [], links: (r.links as Idea['links'] | undefined) ?? [], innerWorld: (r.inner_world as Idea['innerWorld'] | undefined) ?? [],
-    safety: r.safety as Idea['safety'], origin: r.origin as Idea['origin'], brief: r.brief as string,
-    sourceLink: r.source_url ? { label: (r.source_label as string) || (r.source_url as string), url: r.source_url as string } : null,
-    hooks: r.hooks as Idea['hooks'], chosen, ownHook: (r.own_hook as string) || undefined, rehook: r.rehook as Idea['rehook'],
-    beats: r.beats as Idea['beats'], gut: r.gut as Partial<Record<Persona, Gut>>, tips: r.tips as Idea['tips'], notes: r.notes as Idea['notes'],
-    drafted: r.drafted as string[], script: r.script as Idea['script'], prep: r.prep as string[], slate: r.slate as string, look: r.look as Idea['look'],
-    rejectNote: (r.reject_note as string) || undefined, addedAfterLock: !!r.added_after_lock, added: Date.parse(r.created_at as string),
+    id: r.id as string, ideaId: r.idea_id as string, label: r.label as string, status: r.status as Video['status'],
+    workDate: r.work_date as string | null, postDate: r.post_date as string | null, filmOrder: r.film_order as number | null,
+    format: r.format as string, action: r.action as string, ctaLink: (r.cta_link as string) || undefined,
+    type: r.type as string, style: r.style as string, voice: r.voice as string, feeling: r.feeling as string,
+    series: r.series as string, ep: r.ep as number | null,
+    channels: (r.channels as string[] | undefined) ?? [], innerWorld: (r.inner_world as Video['innerWorld'] | undefined) ?? [],
+    hooks: r.hooks as Video['hooks'], chosen, ownHook: (r.own_hook as string) || undefined, rehook: r.rehook as Video['rehook'],
+    beats: r.beats as Video['beats'], gut: r.gut as Partial<Record<Persona, Gut>>, tips: r.tips as Video['tips'],
+    script: r.script as Video['script'], prep: r.prep as string[], slate: r.slate as string, look: r.look as Video['look'],
+    filmed: !!r.filmed, drafted: r.drafted as string[], added: Date.parse(r.created_at as string),
   };
 }
 
 /* ---------- Rows from the app's data ---------- */
 export function rowsOf(d: Data) {
   const ideas: Record<string, Row> = {};
-  for (const i of d.ideas) {
-    if (i.past) continue;
-    ideas[i.id] = {
-      id: i.id, title: i.title, status: i.status, week: i.week, post_date: i.postDate, summary: i.summary, pillar: i.pillar, type: i.type,
-      style: i.style, on_camera: i.onCamera, voice: i.voice, feeling: i.feeling, harm_help: i.harmHelp, cta: i.cta, cta_link: i.ctaLink ?? null,
-      take_n: i.take, story_key: i.story, series: i.series, ep: i.ep, safety: i.safety, origin: i.origin, brief: i.brief,
-      no_story: i.noStory, channels: i.channels, links: i.links, inner_world: i.innerWorld,
-      source_label: i.sourceLink?.label ?? null, source_url: i.sourceLink?.url ?? null, hooks: i.hooks,
-      chosen: i.chosen === null ? null : String(i.chosen), own_hook: i.ownHook ?? null, rehook: i.rehook, beats: i.beats, gut: i.gut, tips: i.tips,
-      notes: i.notes, drafted: i.drafted, script: i.script, prep: i.prep,
-      prep_done: i.prep.map((_, n) => n).filter(n => d.prepDone[`${i.id}:${n}`]), filmed: !!d.filmed[i.id], slate: i.slate, look: i.look,
-      reject_note: i.rejectNote ?? null, added_after_lock: !!i.addedAfterLock, archived: false,
-    };
-  }
+  for (const i of d.ideas) ideas[i.id] = {
+    id: i.id, title: i.title, status: i.status, summary: i.summary, pillar: i.pillar, harm_help: i.harmHelp,
+    take_n: i.take, story_key: i.story, no_story: i.noStory, safety: i.safety, origin: i.origin, brief: i.brief, links: i.links,
+    source_label: i.sourceLink?.label ?? null, source_url: i.sourceLink?.url ?? null,
+    notes: i.notes, drafted: i.drafted, reject_note: i.rejectNote ?? null, archived: false,
+  };
+  const videos: Record<string, Row> = {};
+  for (const v of d.videos) videos[v.id] = {
+    id: v.id, idea_id: v.ideaId, label: v.label, status: v.status, work_date: v.workDate, post_date: v.postDate, film_order: v.filmOrder,
+    format: v.format, action: v.action, cta_link: v.ctaLink ?? null, type: v.type, style: v.style, voice: v.voice, feeling: v.feeling,
+    series: v.series, ep: v.ep, channels: v.channels, inner_world: v.innerWorld, hooks: v.hooks,
+    chosen: v.chosen === null ? null : String(v.chosen), own_hook: v.ownHook ?? null, rehook: v.rehook, beats: v.beats, gut: v.gut, tips: v.tips,
+    script: v.script, prep: v.prep, prep_done: v.prep.map((_, n) => n).filter(n => d.prepDone[`${v.id}:${n}`]),
+    filmed: v.filmed, slate: v.slate, look: v.look, drafted: v.drafted, archived: false,
+  };
   const takes: Record<string, Row> = {};
   for (const [n, t] of Object.entries(d.takes)) takes[n] = { n: Number(n), short: t.short, text: t.text, pillar: t.pillar, on_camera: t.onCamera, archived: false };
   const stories: Record<string, Row> = {};
   for (const [k, s] of Object.entries(d.stories)) stories[k] = { key: k, title: s.title, pillar: s.pillar, known: s.known, missing: s.missing, on_camera: s.onCamera, archived: false };
-  const weeks: Record<string, Row> = {};
-  const weekKeys = new Set([...Object.keys(d.locked), CUR_WEEK]);
-  for (const w of weekKeys) weeks[w] = {
-    week: w, reviewed_on: d.locked[w] ?? null,
-    ...(w === CUR_WEEK ? { ros: d.ros, general_prep_done: Object.keys(d.prepDone).filter(k => k.startsWith('gen:') && d.prepDone[k]).map(k => Number(k.slice(4))) } : {}),
-  };
-  const prefs: Record<string, Row> = { 1: { id: 1, include_proposed: d.includeProposed } };
-  const snapshot = { opts: d.opts, retired: d.retired, pillars: d.pillars, config: d.config, targets: d.targets };
-  return { ideas, takes, stories, weeks, prefs, snapshot };
+  const snapshot = { opts: d.opts, retired: d.retired, pillars: d.pillars, config: d.config, targets: d.targets, difficulty: d.difficulty };
+  return { ideas, videos, takes, stories, snapshot };
 }
 
 /* ---------- Save: write only the fields that changed ----------
@@ -150,10 +154,10 @@ export function rowsOf(d: Data) {
  *
  * Progress is recorded row by row, so a save that fails halfway retries only what's left, and the
  * syncer stays "dirty" (not idle) until it succeeds: a refresh never replaces unsaved edits. */
-const PK = { ideas: 'id', takes: 'n', stories: 'key', weeks: 'week', prefs: 'id' } as const;
+const PK = { ideas: 'id', videos: 'id', takes: 'n', stories: 'key' } as const;
 type Table = keyof typeof PK;
-const TABLES: Table[] = ['takes', 'stories', 'ideas', 'weeks', 'prefs']; // takes and stories first: ideas reference them
-const SET_COLS = new Set(['prep_done', 'general_prep_done']);
+const TABLES: Table[] = ['takes', 'stories', 'ideas', 'videos']; // in reference order: ideas point at takes and stories, videos at ideas
+const SET_COLS = new Set(['prep_done']);
 // Merged item by item with the database's copy, so two places adding to them both keep their adds.
 // `drafted` too: an agent marking a field drafted while she confirms another keeps both.
 const APPEND_COLS = new Set(['notes', 'channels', 'links', 'inner_world', 'drafted']);
@@ -201,7 +205,7 @@ export type SyncHooks = {
 export function makeSyncer(initial: Data, initialStamps: Stamps, hooks: SyncHooks, client?: SupabaseClient<any, any, any>) {
   const db = (client ?? sb) as SupabaseClient<any, any, any>; // a stand-in client in tests
   type Saved = { rows: Record<Table, Record<string, Row>>; config: string };
-  const snapshotOf = (d: Data): Saved => { const r = rowsOf(d); return { rows: { ideas: r.ideas, takes: r.takes, stories: r.stories, weeks: r.weeks, prefs: r.prefs }, config: canon(r.snapshot) }; };
+  const snapshotOf = (d: Data): Saved => { const r = rowsOf(d); return { rows: { ideas: r.ideas, videos: r.videos, takes: r.takes, stories: r.stories }, config: canon(r.snapshot) }; };
   let saved = snapshotOf(initial);
   let stamps: Stamps = structuredClone(initialStamps);
   let savedMaxN = initial.versions[0]?.n ?? 0;
@@ -217,7 +221,7 @@ export function makeSyncer(initial: Data, initialStamps: Stamps, hooks: SyncHook
   let inFlight = 0;
   let seq = 0; // bumps on every queued change: a refresh compares it before and after loading
 
-  const label = (t: Table, k: string, row: Row) => t === 'ideas' ? `"${row.title as string}"` : t === 'takes' ? `take ${k}` : t === 'stories' ? `story "${row.title as string}"` : t === 'weeks' ? `the week of ${k}` : 'your settings';
+  const label = (t: Table, k: string, row: Row) => t === 'ideas' ? `"${row.title as string}"` : t === 'videos' ? `video ${k}` : t === 'takes' ? `take ${k}` : `story "${row.title as string}"`;
 
   /** Write one row. Returns the row as it now stands in the database (as far as this tab's columns go). */
   async function writeRow(t: Table, k: string, cols: Row, base: Row | undefined, row: Row, out: { merged: boolean; clashes: string[] }): Promise<Row> {
@@ -228,7 +232,10 @@ export function makeSyncer(initial: Data, initialStamps: Stamps, hooks: SyncHook
       if (!ins.error) { stamps[t][k] = (ins.data as Row[])[0]?.updated_at as string; return row; }
       if ((ins.error as { code?: string }).code !== '23505') throw Object.assign(new Error(ins.error.message), { code: (ins.error as { code?: string }).code });
       if (t === 'takes') throw Object.assign(new Error('take number taken'), { takeTaken: true });
-      // Another device created the same key (for example this week's row): merge into theirs below, with no base.
+      // A new idea or video whose id is already used (an archived row this tab never loaded): never merge into it,
+      // which would revive that row and hand it her fields. Refuse it (23505 is a class-23 refusal) and reload.
+      if (t === 'ideas' || t === 'videos') throw Object.assign(new Error(`${label(t, k, row)}: that id is already used`), { code: '23505' });
+      // Another device or an agent created the same key: merge into theirs below, with no base.
     }
     // List columns (ticks, notes) always merge with what's in the database now, so another place's
     // items survive even when this tab's copy of the row is current.
@@ -320,9 +327,8 @@ export function makeSyncer(initial: Data, initialStamps: Stamps, hooks: SyncHook
           hooks.onRenumberTake(Number(k), to);
         }
       }
-      // Gone locally (an undo): archive, never delete. Weeks and prefs never disappear.
-      if (t === 'ideas' || t === 'takes' || t === 'stories')
-        for (const k of Object.keys(saved.rows[t])) if (!(k in next.rows[t]) && !(t === 'takes' && [...takeMap.values()].includes(Number(k)))) {
+      // Gone locally (an undo): archive, never delete.
+      for (const k of Object.keys(saved.rows[t])) if (!(k in next.rows[t]) && !(t === 'takes' && [...takeMap.values()].includes(Number(k)))) {
           // Never reached the database (its insert was refused): nothing to archive.
           if (stamps[t][k]) {
             try { await writeRow(t, k, { archived: true }, saved.rows[t][k], { ...saved.rows[t][k], archived: true }, out); }
@@ -343,7 +349,7 @@ export function makeSyncer(initial: Data, initialStamps: Stamps, hooks: SyncHook
     const base = JSON.parse(saved.config) as Row;
     const pendingVersions = d.versions.filter(v => v.key && !savedVersionKeys.has(v.key)).reverse();
     const fresh = pendingVersions.length ? pendingVersions : [{ label: 'Undo: back to the earlier setting', changes: [] as Data['versions'][number]['changes'], key: undefined as string | undefined }];
-    const OBJ = new Set(['config', 'opts', 'retired', 'targets']); // merged key by key; anything else (pillars) as a whole
+    const OBJ = new Set(['config', 'opts', 'retired', 'targets', 'difficulty']); // merged key by key; anything else (pillars) as a whole
     for (let attempt = 0; attempt < 4; attempt++) {
       const top = must(await db.from('config_versions').select('n,label,changes,snapshot').order('n', { ascending: false }).limit(fresh.length)) as Row[];
       const topN = (top[0]?.n as number) ?? 0;

@@ -10,6 +10,7 @@ import { createClient, type SupabaseClient as SC } from '@supabase/supabase-js';
 // Untyped rows: the content schema has no generated types here.
 type SupabaseClient = SC<any, any, any>;
 import { z } from 'zod';
+import { isSkit } from '../../src/lib/skit';
 
 export type Row = Record<string, unknown>;
 export const MODEL = 'claude-opus-5-5';
@@ -50,14 +51,26 @@ export const cardOf = (i: Row) => placesOf(i).find(p => /^marketing\/tiktok\/.+\
 export const folderOf = (card: string | null) => card ? card.replace(/\/stories\/[^/]+$/, '') : 'marketing/tiktok/own-ideas';
 export const isTikTok = (i: Row) => ((i.channels as string[] | null) ?? []).includes('TikTok');
 
+/** `idea` is the video with its idea's fields under it: what the prompts and the checks read. The video's own fields
+ * (format, hooks, script, look...) win; id is the video's, idea_id the idea's. Writes go to the video. */
 export type Context = {
   idea: Row; config: Row; take: Row | null; story: Row | null;
   card: Row | null; brief: Row | null; format: Row | null; references: Row[]; skills: Record<string, Row>;
 };
 
-export async function loadContext(sb: SupabaseClient, ideaId: string): Promise<Context> {
-  const idea = must(await sb.from('ideas').select('*').eq('id', ideaId).maybeSingle()) as Row | null;
+/** The video and its idea, as one row (see Context). */
+export async function loadVideo(sb: SupabaseClient, videoId: string): Promise<Row> {
+  const video = must(await sb.from('videos').select('*').eq('id', videoId).maybeSingle()) as Row | null;
+  if (!video || video.archived) throw new Error('That video is not there (or is archived).');
+  if (video.status === 'cancelled') throw new Error('That video is cancelled.');
+  const idea = must(await sb.from('ideas').select('*').eq('id', video.idea_id as string).maybeSingle()) as Row | null;
   if (!idea || idea.archived) throw new Error('That idea is not there (or is archived).');
+  return { ...idea, ...video, id: video.id, idea_id: idea.id, title: idea.title, idea_status: idea.status,
+    drafted: [...((idea.drafted as string[] | null) ?? []), ...((video.drafted as string[] | null) ?? [])] };
+}
+
+export async function loadContext(sb: SupabaseClient, videoId: string): Promise<Context> {
+  const idea = await loadVideo(sb, videoId);
   const config = (must(await sb.from('config_versions').select('snapshot').order('n', { ascending: false }).limit(1)) as Row[])[0]?.snapshot as Row;
   const take = idea.take_n ? must(await sb.from('takes').select('*').eq('n', idea.take_n).maybeSingle()) as Row | null : null;
   const story = idea.story_key ? must(await sb.from('stories').select('*').eq('key', idea.story_key).maybeSingle()) as Row | null : null;
@@ -75,27 +88,37 @@ export async function loadContext(sb: SupabaseClient, ideaId: string): Promise<C
   };
 }
 
-/** Why the button can't run on this idea, or null. */
+/** Why the button can't run on this video, or null. */
 export function cantRun(ctx: Context): string | null {
-  if (!isTikTok(ctx.idea)) return 'This idea is not planned for TikTok.';
+  if (!isTikTok(ctx.idea)) return 'This video is not planned for TikTok.';
   if (!ctx.card && !ctx.brief && !String(ctx.idea.summary ?? '').trim()) return 'It needs a brief or a story card first.';
   return null;
 }
 
+/** The look fields she wrote herself (not drafted), as JSON: '{}' if none. */
+export const herLook = (i: Row) => {
+  const look = (i.look as Record<string, string> | null) ?? {}, drafted = (i.drafted as string[] | null) ?? [];
+  return JSON.stringify(Object.fromEntries(Object.entries(look).filter(([k, v]) => String(v ?? '').trim() && !drafted.includes(`look.${k}`)).sort()));
+};
+
 /** What she'd lose if it ran: her picked hook, her own script lines, an existing storyboard. */
-export function wouldReplace(i: Row, mode: 'both' | 'storyboard' = 'both'): string[] {
+export type Mode = 'both' | 'storyboard' | 'hooks';
+export function wouldReplace(i: Row, mode: Mode = 'both'): string[] {
   const out: string[] = [];
-  if (mode === 'both' && i.chosen !== null && i.chosen !== undefined) out.push('the hook you picked');
+  if (mode !== 'storyboard' && i.chosen !== null && i.chosen !== undefined) out.push('the hook you picked');
+  if (mode === 'hooks') { if (!out.length && ((i.hooks as unknown[] | null) ?? []).length) out.push('the hooks'); return out; }
   if (((i.script as { d?: boolean }[] | null) ?? []).some(l => !l.d)) out.push('script lines you wrote');
+  if (herLook(i) !== '{}') out.push('look notes you wrote');
+  if (((i.prep_done as unknown[] | null) ?? []).length) out.push('prep you ticked');
   if (((i.beats as unknown[] | null) ?? []).length) out.push('the storyboard beats');
   else if (mode === 'both' && ((i.hooks as unknown[] | null) ?? []).length) out.push('the hooks');
   return out;
 }
 
 /* ---------- Prompts ---------- */
-const doc = (d: Row) => `<doc path="${d.path}" kind="${d.kind}">\n${d.body}\n</doc>`;
+export const doc = (d: Row) => `<doc path="${d.path}" kind="${d.kind}">\n${d.body}\n</doc>`;
 
-const FRAME = `You are running inside the backend of Mellonhead's content planning app, doing the work of one of the TikTok pipeline's skills for a single idea that Mariena (MQ) asked for by tapping a button. The skill for this step is at the top of the message.
+const FRAME = `You are running inside the backend of Mellonhead's content planning app, doing the work of one of the TikTok pipeline's skills for a single video that Mariena (MQ) asked for by tapping a button. A video is one way of making an idea; one idea can have several videos, each in its own format. The skill for this step is at the top of the message.
 
 How this differs from running the skill in Claude Code:
 - You can't read or write files, run commands, post to Slack, or dispatch other agents. Everything you can use is in this prompt. Paths in the skill refer to the docs here by their path attribute.
@@ -115,18 +138,19 @@ export function system(ctx: Context): Anthropic.Beta.Messages.BetaTextBlockParam
   return [{ type: 'text', text: `${FRAME}\n\n${ctx.references.map(doc).join('\n\n')}`, cache_control: { type: 'ephemeral' } }];
 }
 
-function ideaFacts(ctx: Context): string {
+export function ideaFacts(ctx: Pick<Context, 'idea' | 'take' | 'story' | 'card' | 'format' | 'brief'>): string {
   const i = ctx.idea;
   const pick = (k: string) => (i[k] === null || i[k] === undefined || i[k] === '' ? undefined : i[k]);
   const facts = {
-    id: i.id, title: i.title, status: i.status, week: pick('week'), angle: pick('summary'), pillar: pick('pillar'), type: pick('type'),
-    style: pick('style'), on_camera: pick('on_camera'), voice: pick('voice'), feeling: pick('feeling'), harm_help: pick('harm_help'),
-    call_to_action: pick('cta'), series: pick('series'), episode: pick('ep'), safety: i.safety, channels: i.channels,
+    video_id: i.id, idea_id: i.idea_id, title: i.title, video_label: pick('label'), status: i.status, work_date: pick('work_date'), planned_post_date: pick('post_date'),
+    angle: pick('summary'), pillar: pick('pillar'), type: pick('type'),
+    format: pick('format'), style: pick('style'), voice: pick('voice'), feeling: pick('feeling'), harm_help: pick('harm_help'),
+    action: pick('action'), action_link: pick('cta_link'), series: pick('series'), episode: pick('ep'), safety: i.safety, channels: i.channels,
     speaks_to: (i.inner_world as string[] | null)?.length ? i.inner_world : undefined,
     drafted_fields: (i.drafted as string[] | null)?.length ? i.drafted : undefined,
     notes: (i.notes as unknown[] | null)?.length ? i.notes : undefined,
   };
-  const parts = [`The idea (from the app; fields listed in drafted_fields were filled by an agent and she hasn't confirmed them):\n${JSON.stringify(facts, null, 1)}`];
+  const parts = [`The video and its idea (from the app; fields listed in drafted_fields were filled by an agent and she hasn't confirmed them. format is how it's made; action is what she hopes the viewer does):\n${JSON.stringify(facts, null, 1)}`];
   const inAngle = /my take\s*:/i.test(String(i.summary ?? ''));
   if (inAngle) parts.push('Her take is in the angle above, after "my take:". Those are her words (spoken, so trim filler, but keep her meaning and phrasing).');
   if (ctx.take) parts.push(`Her take #${ctx.take.n} from her bank${(i.drafted as string[] | null)?.includes('take') ? ' (picked by an agent, not confirmed by her)' : ''}: ${ctx.take.text}\nOn camera: ${ctx.take.on_camera}`);
@@ -143,7 +167,7 @@ function ideaFacts(ctx: Context): string {
 const skillFor = (ctx: Context, step: 'hooks' | 'storyboard') => `The skill for this step:\n${doc(ctx.skills[step])}`;
 
 export function hooksPrompt(ctx: Context): string {
-  return `${skillFor(ctx, 'hooks')}\n\n${ideaFacts(ctx)}\n\nThis step: hooks. Write this idea's hook options, following the skill. Return the hooks file's full text in hooks_markdown as well as each option in hooks.`;
+  return `${skillFor(ctx, 'hooks')}\n\n${ideaFacts(ctx)}\n\nThis step: hooks. Write this video's hook options, following the skill and its format. Return the hooks file's full text in hooks_markdown as well as each option in hooks.`;
 }
 
 export function storyboardPrompt(ctx: Context, hooks: Hook[], chosen: string | null = null, ownHook: string | null = null): string {
@@ -268,13 +292,13 @@ const MAX_FIELD = 100000;
 function checkSize(what: string, value: unknown) {
   if (JSON.stringify(value).length > MAX_FIELD) throw new Error(`The ${what} came back too long to save.`);
 }
-/** Save a hooks file or storyboard. If another idea already owns that path (two ideas from one card), this idea's
+/** Save a hooks file or storyboard. If another video already owns that path (two videos from one card), this video's
  * copy gets its own path instead of overwriting the other's. Returns the path used. */
-export async function saveDoc(sb: SupabaseClient, path: string, kind: string, title: string, body: string, ideaId: string): Promise<string> {
+export async function saveDoc(sb: SupabaseClient, path: string, kind: string, title: string, body: string, videoId: string): Promise<string> {
   if (body.length > MAX_DOC) throw new Error(`The ${kind} came back too long to save.`);
-  const there = must(await sb.from('docs').select('idea_id').eq('path', path).maybeSingle()) as Row | null;
-  const use = there && there.idea_id && there.idea_id !== ideaId ? path.replace(/\.md$/, `--${ideaId}.md`) : path;
-  await guarded(sb, 'docs', use, 'path', row => (row.body === body && row.idea_id === ideaId ? null : { kind, title, body, idea_id: ideaId }));
+  const there = must(await sb.from('docs').select('video_id').eq('path', path).maybeSingle()) as Row | null;
+  const use = there && there.video_id && there.video_id !== videoId ? path.replace(/\.md$/, `--${videoId}.md`) : path;
+  await guarded(sb, 'docs', use, 'path', row => (row.body === body && row.video_id === videoId ? null : { kind, title, body, video_id: videoId }));
   return use;
 }
 
@@ -293,26 +317,27 @@ export const setJob = async (sb: SupabaseClient, id: string, cols: Row) => { mus
 /* ---------- Starting a run (POST /api/story) ---------- */
 export const LIVE = ['queued', 'hooks', 'storyboard'];
 /** A run never lasts longer than this (Netlify stops background functions at 15 minutes). A live job older than
- * this died without saying so; it is marked failed so it can't block the idea. */
+ * this died without saying so; it is marked failed so it can't block the video. */
 export const STALE_MS = 16 * 60 * 1000;
 
 export type Started = { status: number; body: Record<string, unknown> };
-export async function startStory(sb: SupabaseClient, ideaId: string, replace: boolean, launch: (jobId: string) => Promise<boolean>, mode: 'both' | 'storyboard' = 'both'): Promise<Started> {
+export async function startStory(sb: SupabaseClient, videoId: string, replace: boolean, launch: (jobId: string) => Promise<boolean>, mode: Mode = 'both'): Promise<Started> {
   let ctx: Context;
-  try { ctx = await loadContext(sb, ideaId); } catch (e) { return { status: 404, body: { error: (e as Error).message } }; }
+  try { ctx = await loadContext(sb, videoId); } catch (e) { return { status: 404, body: { error: (e as Error).message } }; }
   const why = cantRun(ctx);
   if (why) return { status: 400, body: { error: why } };
+  if (isSkit(ctx.idea) && mode !== 'hooks') return { status: 400, body: { error: "A skit's script comes from its rounds with Riff. Use Make hooks." } };
   if (mode === 'storyboard' && !((ctx.idea.hooks as unknown[] | null) ?? []).length) return { status: 400, body: { error: 'It needs hooks first.' } };
   const lose = wouldReplace(ctx.idea, mode);
   if (lose.length && !replace) return { status: 409, body: { confirm: `This replaces ${lose.join(' and ')}.` } };
 
   // Clear out a run that died without finishing, so it doesn't block this one.
   await sb.from('jobs').update({ step: 'failed', message: 'It stopped without finishing (ran out of time).', finished_at: new Date().toISOString() })
-    .eq('idea_id', ideaId).in('step', LIVE).lt('updated_at', new Date(Date.now() - STALE_MS).toISOString()).select('id');
+    .eq('video_id', videoId).eq('kind', 'story').in('step', LIVE).lt('updated_at', new Date(Date.now() - STALE_MS).toISOString()).select('id');
 
-  const ins = await sb.from('jobs').insert({ kind: 'story', idea_id: ideaId, options: { replace, mode } }).select('id').single();
+  const ins = await sb.from('jobs').insert({ kind: 'story', video_id: videoId, options: { replace, mode } }).select('id').single();
   if (ins.error) {
-    if (ins.error.code === '23505') return { status: 409, body: { error: "It's already working on this idea." } };
+    if (ins.error.code === '23505') return { status: 409, body: { error: "It's already working on this video." } };
     return { status: 403, body: { error: "Couldn't start it." } };
   }
   const jobId = (ins.data as { id: string }).id;
@@ -327,6 +352,8 @@ export async function startStory(sb: SupabaseClient, ideaId: string, replace: bo
 /** What only she changes while it runs. If any of it changes mid-run, the run stops rather than overwrite it. */
 const herPick = (r: Row) => JSON.stringify({ chosen: r.chosen ?? null, own: r.own_hook ?? null });
 const herLines = (r: Row) => JSON.stringify(((r.script as { t: string; d?: boolean }[] | null) ?? []).filter(l => !l.d).map(l => l.t));
+/** What the storyboard step replaces that she may touch while it runs: beats, ticked prep, and look she wrote. */
+const herBoard = (r: Row) => JSON.stringify({ lines: herLines(r), beats: r.beats ?? [], prep: r.prep_done ?? [], look: herLook(r) });
 class EditedWhileRunning extends Error {}
 class OutOfTime extends Error {}
 const BUDGET_MS = 13 * 60 * 1000; // both calls and the saves, inside Netlify's 15 minutes
@@ -338,7 +365,7 @@ export async function runStory(sb: SupabaseClient, jobId: string, askFn: Ask = a
     .eq('id', jobId).eq('step', 'queued').select('*');
   if (claimed.error || !claimed.data?.length) return;
   const job = claimed.data[0] as Row;
-  const ideaId = String(job.idea_id);
+  const videoId = String(job.video_id);
   const usage: Record<string, Usage> = {};
   const finish = (step: 'done' | 'stopped' | 'failed', message: string) =>
     setJob(sb, jobId, { step, message: message.slice(0, 1000), usage, finished_at: new Date().toISOString() });
@@ -351,9 +378,10 @@ export async function runStory(sb: SupabaseClient, jobId: string, askFn: Ask = a
 
   try {
     client ??= new Anthropic(); // ANTHROPIC_API_KEY from the environment
-    const ctx = await loadContext(sb, ideaId);
+    const ctx = await loadContext(sb, videoId);
     const schema = stepSchema((((ctx.config?.opts as Row | undefined)?.hookFormat as string[] | undefined) ?? []));
-    const storyboardOnly = (job.options as Row | null)?.mode === 'storyboard';
+    const mode = ((job.options as Row | null)?.mode ?? 'both') as Mode;
+    const storyboardOnly = mode === 'storyboard';
     let hooks = (ctx.idea.hooks as Hook[] | null) ?? [];
     let chosen = (ctx.idea.chosen as string | null) ?? null, ownHook = (ctx.idea.own_hook as string | null) ?? null;
 
@@ -367,19 +395,23 @@ export async function runStory(sb: SupabaseClient, jobId: string, askFn: Ask = a
       hooks = h.out!.hooks as Hook[];
       checkSize('hooks', hooks);
       if (h.out!.hooks_markdown.length > MAX_DOC) throw new Error('The hooks file came back too long to save.');
-      // The idea first: if she picked or wrote a hook meanwhile, this stops before anything is saved.
-      await guarded(sb, 'ideas', ideaId, 'id', row => {
+      // The video first: if she picked or wrote a hook meanwhile, this stops before anything is saved.
+      await guarded(sb, 'videos', videoId, 'id', row => {
         if (herPick(row) !== pick0) throw new EditedWhileRunning();
         return { hooks, chosen: null, own_hook: null, rehook: null };
       });
       chosen = null; ownHook = null;
-      await saveDoc(sb, hooksPathFor(ctx), 'hooks', `Hooks: ${ctx.idea.title}`, h.out!.hooks_markdown, ideaId);
+      await saveDoc(sb, hooksPathFor(ctx), 'hooks', `Hooks: ${ctx.idea.title}`, h.out!.hooks_markdown, videoId);
+    }
+    if (mode === 'hooks') {
+      const c = Object.values(usage).reduce((a, u) => a + u.cents, 0);
+      return await finish('done', `${hooks.length} hooks. (about ${c}¢)`);
     }
     await setJob(sb, jobId, { step: 'storyboard', message: storyboardOnly ? 'Writing the storyboard.' : `${hooks.length} hooks written.`, usage });
 
-    /* 2. Storyboard. Picking a hook meanwhile is fine (the storyboard doesn't touch it); only her own script
-     * lines, typed while it ran, stop it. */
-    const lines0 = herLines(ctx.idea);
+    /* 2. Storyboard. Picking a hook meanwhile is fine (the storyboard doesn't touch it); her own script lines,
+     * beats, ticked prep or look notes changed while it ran stop it. */
+    const board0 = herBoard(ctx.idea);
     const s = await askFn(client, system(ctx), storyboardPrompt(ctx, hooks, chosen, ownHook), schema, left());
     usage.storyboard = s.usage;
     if (s.refused) return await finish('stopped', `Hooks are in; the storyboard stopped: ${s.refused}`);
@@ -389,17 +421,17 @@ export async function runStory(sb: SupabaseClient, jobId: string, askFn: Ask = a
     const script = o.script.map(l => ({ t: l.t, d: true, ...(l.needs_her ? { g: l.needs_her } : {}) }));
     checkSize('storyboard', { beats, look: o.look, script, prep: o.prep });
     if (o.storyboard_markdown.length > MAX_DOC) throw new Error('The storyboard file came back too long to save.');
-    await guarded(sb, 'ideas', ideaId, 'id', row => {
-      if (herLines(row) !== lines0) throw new EditedWhileRunning();
+    await guarded(sb, 'videos', videoId, 'id', row => {
+      if (herBoard(row) !== board0) throw new EditedWhileRunning();
       const drafted = new Set((row.drafted as string[] | null) ?? []);
       for (const k of ['setup', 'outfit', 'location', 'props', 'edit']) drafted.add(`look.${k}`);
       return { beats, look: o.look, script, prep: o.prep, prep_done: [], drafted: [...drafted] };
     });
-    await saveDoc(sb, storyboardPathFor(ctx), 'storyboard', `Storyboard: ${ctx.idea.title}`, o.storyboard_markdown, ideaId);
+    await saveDoc(sb, storyboardPathFor(ctx), 'storyboard', `Storyboard: ${ctx.idea.title}`, o.storyboard_markdown, videoId);
     const cents = Object.values(usage).reduce((a, u) => a + u.cents, 0);
     await finish('done', `${storyboardOnly ? 'A' : `${hooks.length} hooks and a`} ${beats.length}-beat storyboard.${o.note ? ` ${o.note}` : ''} (about ${cents}¢)`);
   } catch (e) {
-    const msg = e instanceof EditedWhileRunning ? 'You changed this idea while it ran (a hook pick before the hooks were saved, or script lines of your own), so it stopped without touching them. Run it again when you are ready.'
+    const msg = e instanceof EditedWhileRunning ? 'You changed this video while it ran (a hook pick before the hooks were saved, or your own script lines, beats, look or prep), so it stopped without touching them. Run it again when you are ready.'
       : e instanceof OutOfTime || e instanceof Anthropic.APIConnectionTimeoutError || e instanceof Anthropic.APIUserAbortError || (e as Error)?.name === 'TimeoutError' ? 'It ran out of time. Try again.'
       : e instanceof Anthropic.AuthenticationError ? "The server's Anthropic key was refused."
       : e instanceof Anthropic.RateLimitError ? 'Claude is busy right now. Try again in a minute.'

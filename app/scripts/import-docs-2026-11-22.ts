@@ -9,7 +9,8 @@
  *   hooks       marketing/tiktok/.../hooks/*.md        (the same)
  *   reference   shared-standards.md, hook-research.md, foundation.md, writing-guide.md,
  *               and the newsletter-from-transcripts skill (the storyboard skill uses its Step 6)
- *   skill       .claude/skills/tiktok-hooks/SKILL.md, .claude/skills/tiktok-storyboard/SKILL.md
+ *   skill       .claude/skills/tiktok-hooks/SKILL.md, .claude/skills/tiktok-storyboard/SKILL.md, .claude/skills/tiktok-skit/SKILL.md
+ *   (and marketing/tiktok/skit-craft.md as a reference, for skit rounds; added 2026-11-23)
  *
  * DRY RUN BY DEFAULT: lists every doc and writes the plan (every row to insert) to a JSON file, then prints its sha256.
  *   Dry run: ../scripts/with-env npx tsx scripts/import-docs-2026-11-22.ts --plan <plan.json>
@@ -23,7 +24,7 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from '
 import { homedir, tmpdir } from 'node:os';
 
 type Row = Record<string, unknown>;
-type Doc = { path: string; kind: string; title: string; body: string; idea_id: string | null };
+type Doc = { path: string; kind: string; title: string; body: string; video_id: string | null };
 const arg = (k: string) => { const i = process.argv.indexOf(k); return i >= 0 ? process.argv[i + 1] : undefined; };
 const APPLY = process.argv.includes('--apply');
 const PLAN_PATH = arg('--plan') ?? `${tmpdir()}/import-docs-2026-11-22.plan.json`;
@@ -52,10 +53,13 @@ for (const d of formatDirs) {
 for (const p of mdIn('marketing/content-system/briefs')) wanted.set(p, 'brief');
 for (const p of ['marketing/tiktok/story-formats/shared-standards.md', 'marketing/tiktok/hook-research.md',
   'marketing/content-system/foundation.md', 'writing-guide.md', '.claude/skills/newsletter-from-transcripts/SKILL.md']) wanted.set(p, 'reference');
-for (const p of ['.claude/skills/tiktok-hooks/SKILL.md', '.claude/skills/tiktok-storyboard/SKILL.md']) wanted.set(p, 'skill');
+for (const p of ['.claude/skills/tiktok-hooks/SKILL.md', '.claude/skills/tiktok-storyboard/SKILL.md', '.claude/skills/tiktok-skit/SKILL.md']) wanted.set(p, 'skill');
+// Added 2026-11-23 for skit rounds: Riff's craft (read by the skit backend).
+wanted.set('marketing/tiktok/skit-craft.md', 'reference');
 
 const ideas = must(await c.from('ideas').select('id, title, brief, source_url, links, archived')) as Row[];
 const live = ideas.filter(i => !i.archived);
+const liveVideos = (must(await c.from('videos').select('id, idea_id, status, archived')) as Row[]).filter(v => !v.archived && v.status !== 'cancelled');
 // Any other .md an idea's brief points to (a storyboard used as a brief, a brief elsewhere).
 for (const i of live) {
   const b = String(i.brief ?? '').trim();
@@ -78,9 +82,12 @@ for (const [path, kind] of [...wanted.entries()].sort()) {
   if (!PATH_OK.test(path) || path.includes('..')) { notes.push(`odd path, skipped: ${path}`); continue; }
   const body = readFileSync(`${REPO}/${path}`, 'utf8');
   if (body.length > 400000) { notes.push(`too long, skipped: ${path}`); continue; }
-  const idea_id = kind === 'storyboard' || kind === 'hooks' ? ideaFor(path) : null;
-  if ((kind === 'storyboard' || kind === 'hooks') && !idea_id) notes.push(`${kind} with no single matching idea (kept, unlinked): ${path}`);
-  docs.push({ path, kind, title: titleOf(body, path), body, idea_id });
+  // Storyboards and hooks files belong to a video (ideas and videos, 2026-11-28): the matching idea's only video.
+  const ideaId = kind === 'storyboard' || kind === 'hooks' ? ideaFor(path) : null;
+  const vs = ideaId ? liveVideos.filter(v => v.idea_id === ideaId) : [];
+  const video_id = vs.length === 1 ? vs[0].id as string : null;
+  if ((kind === 'storyboard' || kind === 'hooks') && !video_id) notes.push(`${kind} with no single matching video (kept, unlinked): ${path}`);
+  docs.push({ path, kind, title: titleOf(body, path), body, video_id });
 }
 
 /* ---------- Dry run ---------- */
@@ -96,7 +103,7 @@ if (!APPLY) {
     const list = fresh.filter(d => d.kind === kind);
     if (!list.length) continue;
     console.log(`\n${kind} (${list.length}):`);
-    for (const d of list) console.log(`    ${d.path}  (${Math.round(d.body.length / 1000)}k chars)${d.idea_id ? `  -> idea ${d.idea_id}` : ''}`);
+    for (const d of list) console.log(`    ${d.path}  (${Math.round(d.body.length / 1000)}k chars)${d.video_id ? `  -> video ${d.video_id}` : ''}`);
   }
   if (existing.size) console.log(`\nAlready in the database, skipped: ${docs.length - fresh.length}`);
   if (notes.length) { console.log('\nNotes:'); for (const n of notes) console.log(`    ${n}`); }

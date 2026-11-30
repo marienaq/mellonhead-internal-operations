@@ -1,34 +1,34 @@
 /* One small store: the data (saved in this browser) plus screen state (not saved).
  * Every change clones the data, so undo is "put the old copy back". No database yet (stage E). */
 import { useSyncExternalStore } from 'react';
-import { DEFAULT_CHANNELS, type Data, type Idea } from './types';
+import { DEFAULT_CHANNELS, type Data, type Idea, type Video } from './types';
 import { seed } from './seed';
-import { CUR_WEEK, makingWeek, syncWeek, today } from './dates';
+import { today } from './dates';
 import { loadWithStamps, makeSyncer, remoteEnabled } from './remote';
 
-const KEY = 'mh-content-planner-v1';
+const KEY = 'mh-content-planner-v3';
 
 export type SheetState =
   | { kind: 'field'; id: string; k: string }
   | { kind: 'text'; id: string; k: string }
   | { kind: 'reject'; id: string }
-  | { kind: 'ondeck'; id: string }
-  | { kind: 'date'; id: string }
+  /** A video's dates. work: the work date. post: the planned post date. schedule: edited, posting on a date. posted: went live. */
+  | { kind: 'date'; id: string; mode: 'work' | 'post' | 'schedule' | 'posted' }
   | { kind: 'own'; id: string }
   | { kind: 'chat'; id: string }
   | { kind: 'links'; id: string }
+  | { kind: 'addVideo'; id: string }
   | { kind: 'add' }
-  | { kind: 'addFromIdeas' }
   | { kind: 'reset' };
 
 export interface Ui {
-  week: string;
-  ideasTab: 'proposed' | 'backlog' | 'rejected';
-  dimOpen: Record<string, boolean>;
-  lockConfirm: boolean;
-  backTo: 'ideas' | 'plan' | 'film';
-  filmDay: string | null; // null: the film day from Config
-  focus: number | null;
+  ideasTab: 'proposed' | 'accepted' | 'rejected';
+  backTo: 'ideas' | 'film';
+  /** The video shown on each idea's page, by idea id. */
+  videoOf: Record<string, string>;
+  /** The work date Film shows; null: today. */
+  filmDay: string | null;
+  focus: number;
   scriptOpen: Record<string, boolean>;
   openVersion: number | null;
   editing: string | null;
@@ -39,10 +39,10 @@ export interface Ui {
   flash: string | null;
 }
 
-/** Scheduled ideas publish on their own once the post date passes. */
+/** Scheduled videos publish on their own once the post date passes. */
 function autoPublish(d: Data) {
   const t = today();
-  d.ideas.forEach(i => { if (i.status === 'scheduled' && i.postDate && i.postDate <= t && !i.past) i.status = 'published'; });
+  d.videos.forEach(v => { if (v.status === 'scheduled' && v.postDate && v.postDate <= t) v.status = 'published'; });
   return d;
 }
 
@@ -51,9 +51,7 @@ function load(): Data {
     const raw = localStorage.getItem(KEY);
     if (raw) {
       const d = JSON.parse(raw) as Data;
-      if (d && d.schema === 2 && Array.isArray(d.ideas)) {
-        // Saved before channels, links and "no story" existed.
-        for (const i of d.ideas) { i.channels ??= []; i.links ??= []; i.noStory ??= false; i.innerWorld ??= []; }
+      if (d && d.schema === 3 && Array.isArray(d.ideas) && Array.isArray(d.videos)) {
         d.opts.channel ??= [...DEFAULT_CHANNELS]; d.retired.channel ??= [];
         return autoPublish(d);
       }
@@ -74,10 +72,9 @@ function save(d: Data) {
 }
 
 let data: Data = remoteEnabled ? seed() : load();
-if (!remoteEnabled) syncWeek(data.config.filmWeekday); // remote: loadAll does this once the config arrives
 let ui: Ui = {
-  week: CUR_WEEK, ideasTab: 'proposed', dimOpen: {}, lockConfirm: false, backTo: 'plan',
-  filmDay: null, focus: null, scriptOpen: {}, openVersion: null, editing: null, adding: null,
+  ideasTab: 'proposed', backTo: 'ideas', videoOf: {},
+  filmDay: null, focus: 0, scriptOpen: {}, openVersion: null, editing: null, adding: null,
   retiredOpen: {}, sheet: null, toast: null, flash: null,
 };
 let snap: { data: Data; ui: Ui; mode: Mode; modeError: string } = { data, ui, mode, modeError };
@@ -107,6 +104,15 @@ export function update(fn: (d: Data) => void, msg?: string, undoable = false) {
   if (msg) toast(msg, undoable ? prev : null); else emit();
 }
 /** Change the data without saving a toast or history: used while dragging. */
+/** Resolves true once every local change has reached the database (false if it hasn't within `ms`). */
+export async function whenSaved(ms = 20000): Promise<boolean> {
+  if (mode === 'local' || !syncer) return true;
+  const end = Date.now() + ms;
+  // The syncer folds changes for 400ms before it starts; give it that long to pick this one up.
+  await new Promise(r => setTimeout(r, 450));
+  while (!syncer.idle()) { if (Date.now() > end) return false; await new Promise(r => setTimeout(r, 200)); }
+  return true;
+}
 export function updateQuiet(fn: (d: Data) => void) { const next = structuredClone(data); fn(next); data = next; save(data); emit(); }
 export function restore(d: Data) { data = d; save(data); ui = { ...ui, toast: null }; emit(); }
 
@@ -123,7 +129,6 @@ export async function startRemote() {
     const { data: loaded, stamps } = await loadWithStamps();
     const baseline = structuredClone(loaded); // what's in the database now
     data = autoPublish(loaded);
-    ui = { ...ui, week: CUR_WEEK, filmDay: null }; // loadWithStamps settled the week from the film-day setting
     syncer = makeSyncer(baseline, stamps, {
       // The saved list from the database, plus versions made here that aren't saved yet.
       onVersions: v => { data = { ...data, versions: [...data.versions.filter(x => x.key && !syncer!.versionSaved(x.key)), ...v] }; emit(); },
@@ -158,16 +163,15 @@ let refreshing = false;
 let retryQueued = false; // one waiting retry at a time, however many ticks ask
 /** Pick up changes made elsewhere (phone, laptop, agents). Only when nothing is waiting to save, failed to
  * save, or changed while it loaded, so it never replaces an edit that hasn't reached the database.
- * Undo is dropped: it would restore stale rows. A new week reloads the page instead. */
+ * Undo is dropped: it would restore stale rows. */
 export async function refresh(): Promise<void> {
   if (mode !== 'ready' || !syncer || refreshing) return;
   if (!syncer.idle()) { if (!retryQueued) { retryQueued = true; setTimeout(() => { retryQueued = false; void refresh(); }, 1000); } return; }
   refreshing = true;
   const seq = syncer.seq();
   try {
-    const { data: fresh, stamps } = await loadWithStamps(undefined, false);
+    const { data: fresh, stamps } = await loadWithStamps();
     if (!syncer.idle() || syncer.seq() !== seq) { if (!retryQueued) { retryQueued = true; setTimeout(() => { retryQueued = false; void refresh(); }, 1000); } return; } // changed during the load: try again after it saves
-    if (makingWeek(today(), fresh.config.filmWeekday) !== CUR_WEEK) { location.reload(); return; }
     syncer.rebase(structuredClone(fresh), stamps);
     data = autoPublish(fresh);
     if (refreshNote) { const n = refreshNote; refreshNote = ''; ui = { ...ui, toast: null }; toast(n); }
@@ -177,23 +181,17 @@ export async function refresh(): Promise<void> {
   finally { refreshing = false; }
 }
 
-/** Reload the page once nothing is waiting to save (a new week, or a film-day change that moves the week). */
-export function reloadWhenIdle() {
-  if (mode === 'local' || !syncer || syncer.idle()) { location.reload(); return; }
-  setTimeout(reloadWhenIdle, 500);
-}
-/** After the film day changes: if that moves which week is "this week", reload into it. */
-export function checkWeek() {
-  if (makingWeek(today(), data.config.filmWeekday) !== CUR_WEEK) reloadWhenIdle();
-}
-
 export function resetToSeed() {
   if (mode !== 'local') return;
   const prev = data;
   data = autoPublish(seed());
   save(data);
-  ui = { ...ui, week: CUR_WEEK, dimOpen: {}, lockConfirm: false, focus: null, scriptOpen: {}, sheet: null };
+  ui = { ...ui, videoOf: {}, focus: 0, scriptOpen: {}, sheet: null };
   toast('Back to the seed data.', prev);
 }
 
 export const findIdea = (d: Data, id: string): Idea | undefined => d.ideas.find(i => i.id === id);
+export const findVideo = (d: Data, id: string): Video | undefined => d.videos.find(v => v.id === id);
+/** An idea's live videos, oldest first. Cancelled ones last. */
+export const videosOf = (d: Data, ideaId: string): Video[] =>
+  d.videos.filter(v => v.ideaId === ideaId).sort((a, b) => Number(a.status === 'cancelled') - Number(b.status === 'cancelled') || (a.added ?? 0) - (b.added ?? 0));
