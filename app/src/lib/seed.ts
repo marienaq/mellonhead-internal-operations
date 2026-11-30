@@ -401,7 +401,7 @@ export function seed(): Data {
       'hh.gap': [0, 1], 'feeling.each': [0, 3],
       'format.talking to camera': [4, 5], 'format.skit': [1, 1], 'difficulty.5': [0, 1], 'funnel.bottom': [1, 2],
     },
-    difficulty: { 'talking to camera': 1, 'voiceover/vlog': 2, 'b-roll clip': 1, carousel: 3, static: 3, skit: 5, demo: 2 },
+    difficulty: { 'talking to camera': 1, 'voiceover/vlog': 2, 'b-roll clip': 1, carousel: 3, static: 3, skit: 5, demo: 3 },
     prepDone: {},
   };
 }
