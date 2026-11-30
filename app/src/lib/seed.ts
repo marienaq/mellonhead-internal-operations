@@ -360,7 +360,7 @@ export function seed(): Data {
       type: ['authority', 'storyline', 'personality', 'follow the signal'],
       feeling: ['empowered', 'seen', 'inspired', 'motivated', 'cheeky', 'curious', 'optimistic'],
       style: ['listicle', 'AI-ITA', 'workplace advice', 'Old Tech Panics', 'Tales From Tech Support', 'documenting my work', 'show and tell', 'hot take', 'skit', 'felt-world story', 'long-form cut'],
-      format: ['talking to camera', 'voiceover/vlog', 'b-roll clip', 'carousel', 'static', 'skit'],
+      format: ['talking to camera', 'voiceover/vlog', 'b-roll clip', 'carousel', 'static', 'skit', 'demo'],
       voice: ['Mariena', 'narrator', 'AI voice (felt character)'],
       harmHelp: ['harm', 'help', 'neutral'],
       action: ['view', 'share', 'follow', 'save or comment', 'lead', 'purchase'],
@@ -401,7 +401,7 @@ export function seed(): Data {
       'hh.gap': [0, 1], 'feeling.each': [0, 3],
       'format.talking to camera': [4, 5], 'format.skit': [1, 1], 'difficulty.5': [0, 1], 'funnel.bottom': [1, 2],
     },
-    difficulty: { 'talking to camera': 1, 'voiceover/vlog': 2, 'b-roll clip': 1, carousel: 3, static: 3, skit: 5 },
+    difficulty: { 'talking to camera': 1, 'voiceover/vlog': 2, 'b-roll clip': 1, carousel: 3, static: 3, skit: 5, demo: 2 },
     prepDone: {},
   };
 }
