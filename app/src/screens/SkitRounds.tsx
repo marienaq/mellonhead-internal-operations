@@ -195,6 +195,11 @@ export function SkitRounds({ i, focus }: { i: Video; focus?: boolean }) {
               <div className="sheet-actions" style={{ justifyContent: 'flex-start' }}>
                 <button className="btn primary" disabled={busy} onClick={() => { void startRiff(); }}>{busy ? 'Starting…' : `Ask Riff for round ${last.n + 1}`}</button>
                 <button className="btn" disabled={busy} onClick={() => { void takeBack(); }}>Take it back</button></div></>)}
+          {/* The round after this one was archived, so this closed round is the last one: Riff carries on from it. */}
+          {last.state === 'closed' && (live
+            ? <p><strong>Riff is writing round {last.n + 1}…</strong> <span className="num">{mmss(Date.now() - since)}</span></p>
+            : <>{lastJobLine ?? <p className="small">The round after this one was archived. Riff can write the next one from your choices here.</p>}
+              <div><button className="btn primary" disabled={busy} onClick={() => { void startRiff(); }}>{busy ? 'Starting…' : `Ask Riff for round ${last.n + 1}`}</button></div></>)}
           {last.state === 'settled' && <><p>Settled. Your version is the script and the beats.</p>
             <div><button className="btn" disabled={busy} onClick={() => { void reopen(); }}>Reopen this round</button></div></>}
         </div>

@@ -22,7 +22,8 @@ export type SheetState =
   | { kind: 'reset' };
 
 export interface Ui {
-  ideasTab: 'proposed' | 'accepted' | 'rejected';
+  /** An idea status, or 'videos': the proposed videos. */
+  ideasTab: 'proposed' | 'accepted' | 'rejected' | 'videos';
   backTo: 'ideas' | 'film';
   /** The video shown on each idea's page, by idea id. */
   videoOf: Record<string, string>;

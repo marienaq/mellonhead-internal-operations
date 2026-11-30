@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import type { Data, Idea, Origin, Status } from '../lib/types';
-import { addTake, moveIdea, nextTakeNumber, readiness } from '../lib/logic';
+import type { Data, Idea, Origin, Status, Video } from '../lib/types';
+import { addTake, moveIdea, nextTakeNumber, readiness, videoName } from '../lib/logic';
 import { closeSheet, getData, openSheet, setUi, toast, update, useStore, videosOf } from '../lib/store';
 import { currentScreen, go } from '../lib/router';
 import { Band, Icon, PillarChip, ProtoBar, ReadyDot, Sheet, SrcLine, asset } from '../components/ui';
@@ -40,14 +40,29 @@ function IdeaCard({ d, i }: { d: Data; i: Idea }) {
   </article>;
 }
 
+/** A video an agent proposed, waiting on her: opens on its idea's page, showing that video. */
+function ProposedVideoCard({ d, v }: { d: Data; v: Video }) {
+  const i = d.ideas.find(x => x.id === v.ideaId);
+  return <article className="card idea-card">
+    {v.rehook && <span className="rehook-badge">Re-hook needed</span>}
+    <h3>{i?.title ?? v.ideaId}</h3>
+    {i && <div className="idea-meta"><PillarChip d={d} p={i.pillar} /></div>}
+    <p className="hookline">Proposed video: {videoName(d, v)}</p>
+    <div className="card-actions">
+      <button className="btn sm open" onClick={() => openIdea(v.ideaId, v.id)}>Open {Icon.chev}</button>
+    </div>
+  </article>;
+}
+
 export function IdeasScreen() {
   const { data: d, ui } = useStore();
-  const tabs: [typeof ui.ideasTab, string][] = [['proposed', 'New'], ['accepted', 'Accepted'], ['rejected', 'Rejected']];
+  const tabs: [Exclude<typeof ui.ideasTab, 'videos'>, string][] = [['proposed', 'New'], ['accepted', 'Accepted'], ['rejected', 'Rejected']];
   const order = { red: 0, yellow: 1, green: 2 };
+  const proposedVideos = d.videos.filter(v => v.status === 'proposed').sort((a, b) => (b.added || 0) - (a.added || 0));
   const list = d.ideas.filter(i => i.status === ui.ideasTab)
     .sort((a, b) => (b.added || 0) - (a.added || 0) || order[readiness(a).level] - order[readiness(b).level]);
   const nNew = d.ideas.filter(i => i.status === 'proposed').length;
-  const nVideos = d.videos.filter(v => v.status === 'proposed').length;
+  const nVideos = proposedVideos.length;
   return <>
     <ProtoBar />
     <Band pos="18% 62%" />
@@ -59,9 +74,14 @@ export function IdeasScreen() {
       <p><strong>{nNew} new idea{nNew === 1 ? '' : 's'} waiting on you{nVideos ? `, and ${nVideos} proposed video${nVideos === 1 ? '' : 's'}` : ''}</strong><span className="muted">Accept an idea to make it, as many times and ways as you like. Each video has its own format, work date and post date. A rejection note helps the next pitch.</span></p></div>
     <div className="tabs" role="tablist" style={{ marginTop: 18 }}>
       {tabs.map(([k, l]) => <button key={k} role="tab" aria-selected={ui.ideasTab === k} onClick={() => setUi({ ideasTab: k })}>{l} <span className="count-pill num">{d.ideas.filter(i => i.status === k).length}</span></button>)}
+      <button role="tab" aria-selected={ui.ideasTab === 'videos'} onClick={() => setUi({ ideasTab: 'videos' })}>Proposed videos <span className="count-pill num">{nVideos}</span></button>
     </div>
     <div className="section" style={{ marginTop: 14 }}>
-      {list.length ? <div className="idea-grid">{list.map(i => <IdeaCard key={i.id} d={d} i={i} />)}</div>
+      {ui.ideasTab === 'videos' ? (proposedVideos.length
+        ? <div className="idea-grid">{proposedVideos.map(v => <ProposedVideoCard key={v.id} d={d} v={v} />)}</div>
+        : <div className="card empty"><img className="felt-c" src={asset('bev')} alt="" style={{ width: 72, height: 72 }} /><p><strong>Nothing here</strong></p>
+          <p className="muted small">Videos an agent suggests land here until you say yes or no on the idea's page.</p></div>)
+      : list.length ? <div className="idea-grid">{list.map(i => <IdeaCard key={i.id} d={d} i={i} />)}</div>
         : <div className="card empty"><img className="felt-c" src={asset('bev')} alt="" style={{ width: 72, height: 72 }} /><p><strong>Nothing here</strong></p>
           <p className="muted small">{ui.ideasTab === 'rejected' ? 'Ideas you reject land here with your note.' : ui.ideasTab === 'accepted' ? 'Ideas you said yes to land here, made or not yet.' : 'All caught up. Orca pitches new ones Sunday night.'}</p></div>}
     </div>

@@ -23,16 +23,18 @@ class FakeDb {
     if (this.before) { const f = this.before; this.before = null; f(this); }
     if (name !== 'add_skit_round') return { data: null, error: { message: 'no such function' } };
     const rs = this.t.skit_rounds;
-    let n: number;
+    // The last round is the newest live one (20261129120000): an archived round is never the base.
+    const last = rs.filter(r => r.video_id === a.p_video && !r.archived).sort((x, y) => Number(y.n) - Number(x.n))[0];
     if (a.p_prev === null) {
-      if (rs.some(r => r.video_id === a.p_video && !r.archived)) return { data: null, error: { message: 'round 1 exists' } };
-      n = 1;
+      if (last) return { data: null, error: { message: 'round 1 exists' } };
     } else {
-      if (a.p_prev_stamp && rs.some(r => r.id === a.p_prev && r.updated_at !== a.p_prev_stamp)) return { data: null, error: { message: 'the round changed since the writer read it' } };
-      const prev = rs.find(r => r.id === a.p_prev && r.video_id === a.p_video && r.state === 'with_writer');
-      if (!prev) return { data: null, error: { message: 'not with the writer' } };
-      prev.state = 'closed'; n = Number(prev.n) + 1;
+      if (!last || last.id !== a.p_prev) return { data: null, error: { message: 'not with the writer' } };
+      if (a.p_prev_stamp && last.updated_at !== a.p_prev_stamp) return { data: null, error: { message: 'the round changed since the writer read it' } };
+      if (last.state === 'with_writer') last.state = 'closed';
+      else if (last.state !== 'closed') return { data: null, error: { message: 'not with the writer' } };
     }
+    const n = (last ? Number(last.n) : 0) + 1;
+    if (rs.some(r => r.video_id === a.p_video && !r.archived && r.n === n)) return { data: null, error: { message: 'duplicate key', code: '23505' } };
     const id = crypto.randomUUID();
     rs.push({ id, video_id: a.p_video, n, made_by: 'writer', state: 'with_her', body: structuredClone(a.p_body), choices: {}, archived: false, updated_at: this.stamp() });
     return { data: id, error: null };
@@ -255,6 +257,26 @@ await (async () => {
   db.before = d => { const r = d.t.skit_rounds[1]; r.choices = { marks: { 'r2.1b': 'keep' } }; r.updated_at = d.stamp(); };
   await runSkit(sb(db), 'J4', fakeAsk([{ out: ans2, refused: null, usage: U }]).f, fakeClient);
   check('run: her choices changed since the writer read them, so the old round is not added', rounds(db).length === 2 && job(db).step === 'stopped', job(db));
+
+  // The newest round was archived (ai-workflows#64): the writer builds on the last live round, which is closed.
+  {
+    const d = freshDb();
+    d.t.skit_rounds.push(
+      { id: 'R1', video_id: 'ai-court-1', n: 1, state: 'closed', body: buildRound(ROUND1, 1, [], 'first'), choices: { marks: { 'r1.A': 'keep' } }, archived: false, updated_at: d.stamp() },
+      { id: 'R2', video_id: 'ai-court-1', n: 2, state: 'with_her', body: buildRound(ans2, 2, [], 'next'), choices: {}, archived: true, updated_at: d.stamp() });
+    d.t.jobs.push({ id: 'JA', kind: 'skit', video_id: 'ai-court-1', step: 'queued', options: {}, updated_at: d.stamp() });
+    const aa = fakeAsk([{ out: ans2, refused: null, usage: U }]);
+    await runSkit(sb(d), 'JA', aa.f, fakeClient);
+    const live = rounds(d).filter(r => !(r as Round & { archived: boolean }).archived);
+    check('run: newest round archived, a new round 2 follows the closed round 1', job(d).step === 'done' && live.length === 2 && live[0].state === 'closed' && live[1].n === 2 && live[1].state === 'with_her' && rounds(d).length === 3, job(d));
+    check('run: the new round is built on round 1, not the archived one', aa.calls[0].prompt.includes('[r1.A1]') && aa.calls[0].prompt.includes('This is round 2'));
+    // Every round archived: it starts again at round 1.
+    const e = freshDb();
+    e.t.skit_rounds.push({ id: 'R1', video_id: 'ai-court-1', n: 1, state: 'with_her', body: buildRound(ROUND1, 1, [], 'first'), choices: {}, archived: true, updated_at: e.stamp() });
+    e.t.jobs.push({ id: 'JB', kind: 'skit', video_id: 'ai-court-1', step: 'queued', options: {}, updated_at: e.stamp() });
+    await runSkit(sb(e), 'JB', fakeAsk([{ out: ROUND1, refused: null, usage: U }]).f, fakeClient);
+    check('run: every round archived, round 1 is written again', job(e).step === 'done' && rounds(e).length === 2 && rounds(e)[1].n === 1 && rounds(e)[1].state === 'with_her', job(e));
+  }
 
   // Refusal, a stop, a bad answer, and an error.
   for (const [name, ans, step, text] of [
