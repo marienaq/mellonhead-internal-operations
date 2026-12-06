@@ -7,6 +7,7 @@ import { HOLIDAYS, md, today, weekday, wmd } from '../lib/dates';
 import { ACTION_PHRASE, DEFAULT_TIPS, GENERAL_PREP, PERSONAS, dayLabel, videoName, videosOn, workDays } from '../lib/logic';
 import { findIdea, findVideo, getData, getUi, setUi, toast, update, updateQuiet, useStore } from '../lib/store';
 import { Band, Icon, PEG, ProtoBar, asset } from '../components/ui';
+import { isHer, isSkit, linesFor, speakersOf } from '../lib/skit';
 import { Beats } from './IdeaPage';
 import { openIdea } from './Ideas';
 
@@ -46,6 +47,9 @@ function ScriptLineEdit({ v, n }: { v: Video; n: number }) {
 
 function ScriptBlock({ v, open }: { v: Video; open: boolean }) {
   const nd = v.script.filter(l => l.d).length, ng = v.script.filter(l => l.g).length;
+  // A skit gets one copy button per character (a script with two or more speakers counts too).
+  const named = speakersOf(v.script);
+  const speakers = isSkit(v) || named.length > 1 ? named : [];
   return <div style={{ display: 'grid', gap: 10 }}>
     <button className="script-toggle" aria-expanded={open} onClick={() => setUi({ scriptOpen: { ...getUi().scriptOpen, [v.id]: !open } })}>
       <span>Script <span className="muted small" style={{ fontWeight: 500 }}>{v.script.length ? `${v.script.length} lines${nd ? `, ${nd} drafted` : ''}${ng ? `, ${ng} need you` : ''}` : 'empty'}</span></span><span className="chev">{Icon.chev}</span></button>
@@ -58,6 +62,12 @@ function ScriptBlock({ v, open }: { v: Video; open: boolean }) {
           try { await navigator.clipboard.writeText(text); toast(left ? `Script copied. ${left} line${left > 1 ? 's' : ''} still need${left > 1 ? '' : 's'} you.` : 'Script copied. Paste it into your teleprompter.'); }
           catch { toast("Couldn't copy here. Select the lines and copy them."); }
         }}>Copy for teleprompter</button>
+        {speakers.map(who => <button key={who} className="btn sm" onClick={async () => {
+          // Film by character: just this character's lines, without the name, one per paragraph.
+          const name = isHer(who) ? 'Your' : `${who}'s`;
+          try { await navigator.clipboard.writeText(linesFor(v.script, who)); toast(`${name} lines copied. Paste them into your teleprompter.`); }
+          catch { toast("Couldn't copy here. Select the lines and copy them."); }
+        }}>Copy {isHer(who) ? 'your' : who} lines</button>)}
         <button className="btn sm" onClick={() => update(dd => { findVideo(dd, v.id)!.script.push({ t: '', d: false }); })}>{Icon.plus} Add a line</button>
         <span className="muted small">Word for word what you'll say. Edit a drafted line and it becomes yours.</span></div></div>}
   </div>;

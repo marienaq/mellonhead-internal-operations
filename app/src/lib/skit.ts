@@ -117,3 +117,24 @@ export function settle(r: { body: RoundBody; choices: Choices }) {
 
 /** A short label for an option or line, as she'd say it: "A", "A2", "Ab" (round 1) or "1a", "1a.2". */
 export function labelOf(id: string): string { return id.replace(/^r\d+\./, ''); }
+
+/** Who says a script line and what they say. The `who` field wins; otherwise a leading name in capitals
+ * ("REPORTER: ...", "MQ (to camera): ...") is the speaker and comes off the text. Nobody named: `who` is ''. */
+export function speakerOf(l: { t: string; who?: string }): { who: string; t: string } {
+  const t = l.t.trim();
+  const m = /^([A-Z][A-Z0-9 .'’&-]*[A-Z0-9])(\s*\([^)]*\))?\s*:\s*/.exec(t);
+  if (l.who?.trim()) return { who: l.who.trim(), t: m && norm(m[1]) === norm(l.who) ? t.slice(m[0].length) : t };
+  return m ? { who: m[1], t: t.slice(m[0].length) } : { who: '', t };
+}
+
+/** The speakers in a script, in the order they first speak. Names that differ only in case are one speaker. */
+export function speakersOf(script: { t: string; who?: string }[]): string[] {
+  const seen = new Map<string, string>();
+  for (const l of script) { const { who, t } = speakerOf(l); if (who && t && !seen.has(norm(who))) seen.set(norm(who), who); }
+  return [...seen.values()];
+}
+
+/** One speaker's lines, verbatim and without their name, one per paragraph: ready for a teleprompter. */
+export function linesFor(script: { t: string; who?: string }[], who: string): string {
+  return script.map(speakerOf).filter(l => l.t && norm(l.who) === norm(who)).map(l => l.t).join('\n\n');
+}
