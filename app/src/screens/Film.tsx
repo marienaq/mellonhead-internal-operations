@@ -7,7 +7,7 @@ import { HOLIDAYS, md, today, weekday, wmd } from '../lib/dates';
 import { ACTION_PHRASE, DEFAULT_TIPS, GENERAL_PREP, PERSONAS, dayLabel, videoName, videosOn, workDays } from '../lib/logic';
 import { findIdea, findVideo, getData, getUi, setUi, toast, update, updateQuiet, useStore } from '../lib/store';
 import { Band, Icon, PEG, ProtoBar, asset } from '../components/ui';
-import { isHer, isSkit, linesFor, speakersOf } from '../lib/skit';
+import { isHer, isSkit, linesFor, scriptToText, speakerOf, speakersOf, teleprompterText, textToScript } from '../lib/skit';
 import { Beats } from './IdeaPage';
 import { openIdea } from './Ideas';
 
@@ -33,15 +33,19 @@ function GenCk({ on, text, toggle }: { on: boolean; text: string; toggle: () => 
   return <li><button className="ck" aria-pressed={on} onClick={toggle}><span className="box">{on && Icon.check}</span><span className="txt">{text}</span><span /></button></li>;
 }
 
-/* A script line you can edit in place. Editing a drafted line makes it yours (D33). */
-function ScriptLineEdit({ v, n }: { v: Video; n: number }) {
-  const l = v.script[n];
-  return <div className="sline-wrap">
-    <textarea className={`sline ${l.d ? 'is-drafted' : ''}`} rows={1} aria-label={`Script line ${n + 1}`} value={l.t}
-      style={{ resize: 'none', fieldSizing: 'content' } as React.CSSProperties}
-      onChange={e => { const t = e.target.value; updateQuiet(dd => { const s = findVideo(dd, v.id)!.script[n]; s.t = t; s.d = false; delete s.g; }); }} />
-    {l.d ? <span className="drafted">drafted</span> : <span />}
-    {l.g && <span className="needs" style={{ gridColumn: '1/-1', justifySelf: 'start' }}>needs you: {l.g}</span>}
+/* The whole script in one text box: one paragraph per turn, "NAME: words" for a speaker. Editing a drafted line
+ * makes it yours (D33). While she types, the box keeps her text as she has it; it's tidied when she leaves the box. */
+function ScriptText({ v }: { v: Video }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const value = draft ?? scriptToText(v.script);
+  const drafted = v.script.filter(l => l.d && l.t.trim());
+  return <div style={{ display: 'grid', gap: 6 }}>
+    <textarea className="sline script-text" aria-label="Script" value={value} placeholder={'ANCHOR: First line\n\nREPORTER: Next line'}
+      style={{ resize: 'vertical', fieldSizing: 'content', minHeight: 160 } as React.CSSProperties}
+      onFocus={() => setDraft(scriptToText(v.script))} onBlur={() => setDraft(null)}
+      onChange={e => { const t = e.target.value; setDraft(t); updateQuiet(dd => { const x = findVideo(dd, v.id)!; x.script = textToScript(t, x.script); }); }} />
+    {drafted.length > 0 && <span className="muted small">Drafted by Claude, not yours yet: {drafted.map(l => `"${speakerOf(l).t.slice(0, 40)}${speakerOf(l).t.length > 40 ? '…' : ''}"`).join(', ')}</span>}
+    {v.script.filter(l => l.g).map((l, k) => <span key={k} className="needs" style={{ justifySelf: 'start' }}>needs you: {l.g}</span>)}
   </div>;
 }
 
@@ -53,11 +57,11 @@ function ScriptBlock({ v, open }: { v: Video; open: boolean }) {
   return <div style={{ display: 'grid', gap: 10 }}>
     <button className="script-toggle" aria-expanded={open} onClick={() => setUi({ scriptOpen: { ...getUi().scriptOpen, [v.id]: !open } })}>
       <span>Script <span className="muted small" style={{ fontWeight: 500 }}>{v.script.length ? `${v.script.length} lines${nd ? `, ${nd} drafted` : ''}${ng ? `, ${ng} need you` : ''}` : 'empty'}</span></span><span className="chev">{Icon.chev}</span></button>
-    {open && <div className="script">{v.script.map((_, n) => <ScriptLineEdit key={n} v={v} n={n} />)}
+    {open && <div className="script"><ScriptText v={v} />
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
         <button className="btn sm primary" disabled={!v.script.some(l => l.t.trim())} onClick={async () => {
           // Verbatim, one line per paragraph, ready to paste into a teleprompter app.
-          const text = v.script.map(l => l.t.trim()).filter(Boolean).join('\n\n');
+          const text = teleprompterText(v.script);
           const left = v.script.filter(l => l.g).length;
           try { await navigator.clipboard.writeText(text); toast(left ? `Script copied. ${left} line${left > 1 ? 's' : ''} still need${left > 1 ? '' : 's'} you.` : 'Script copied. Paste it into your teleprompter.'); }
           catch { toast("Couldn't copy here. Select the lines and copy them."); }
@@ -68,8 +72,7 @@ function ScriptBlock({ v, open }: { v: Video; open: boolean }) {
           try { await navigator.clipboard.writeText(linesFor(v.script, who)); toast(`${name} lines copied. Paste them into your teleprompter.`); }
           catch { toast("Couldn't copy here. Select the lines and copy them."); }
         }}>Copy {isHer(who) ? 'your' : who} lines</button>)}
-        <button className="btn sm" onClick={() => update(dd => { findVideo(dd, v.id)!.script.push({ t: '', d: false }); })}>{Icon.plus} Add a line</button>
-        <span className="muted small">Word for word what you'll say. Edit a drafted line and it becomes yours.</span></div></div>}
+        <span className="muted small">Word for word what you'll say. Start a line with a name and a colon (ANCHOR:) for a character.</span></div></div>}
   </div>;
 }
 

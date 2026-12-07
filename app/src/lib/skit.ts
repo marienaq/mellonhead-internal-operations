@@ -118,23 +118,105 @@ export function settle(r: { body: RoundBody; choices: Choices }) {
 /** A short label for an option or line, as she'd say it: "A", "A2", "Ab" (round 1) or "1a", "1a.2". */
 export function labelOf(id: string): string { return id.replace(/^r\d+\./, ''); }
 
-/** Who says a script line and what they say. The `who` field wins; otherwise a leading name in capitals
- * ("REPORTER: ...", "MQ (to camera): ...") is the speaker and comes off the text. Nobody named: `who` is ''. */
+/* A leading speaker name: "REPORTER: ...", "MQ (to camera): ...". Capitals, or (any case) a name the script already
+ * uses as a speaker, so "Anchor:" works once ANCHOR is in the cast, but "Note: ..." isn't read as a speaker. */
+// Edit and film cues, not people.
+const NOT_SPEAKERS = new Set(['on screen', 'onscreen', 'note', 'notes', 'cue', 'prep', 'broll', 'b roll', 'edit', 'sfx', 'text', 'caption', 'captions', 'emphasis', 'big type', 'cut', 'music', 'scene', 'setup']);
+const PREFIX = /^([A-Za-z][A-Za-z0-9 .'’&-]{0,40}?)(\s*\([^)]*\))?\s*:\s*/;
+function prefixOf(line: string, known: Set<string>): { who: string; rest: string } | null {
+  const m = PREFIX.exec(line);
+  if (!m) return null;
+  const name = m[1].trim();
+  if (NOT_SPEAKERS.has(norm(name))) return null;
+  const caps = /^[A-Z][A-Z0-9 .'’&-]*$/.test(name) && /[A-Z]{2}/.test(name);
+  return caps || known.has(norm(name)) ? { who: name, rest: line.slice(m[0].length) } : null;
+}
+const knownOf = (script: { who?: string }[]) => new Set(script.map(l => norm(l.who ?? '')).filter(Boolean));
+
+/** A script as turns: who speaks, and what they say. A name at the start of a text line ("ANCHOR: ...") starts a new
+ * turn, so one saved line holding two speakers splits in two; the name in the text wins over the line's `who` tag.
+ * A line with no name in its text belongs to its `who`, or to nobody (''). */
+export function turnsOf(script: { t: string; who?: string }[]): { who: string; t: string }[] {
+  const known = knownOf(script);
+  const out: { who: string; t: string }[] = [];
+  for (const l of script) {
+    let cur: { who: string; t: string[] } | null = null;
+    const flush = () => { if (cur) { const t = cur.t.join('\n').trim(); if (t) out.push({ who: cur.who, t }); } };
+    for (const line of l.t.split('\n')) {
+      const p = prefixOf(line.trim(), known);
+      if (p) { flush(); cur = { who: p.who, t: [p.rest] }; }
+      else if (cur) cur.t.push(line);
+      else cur = { who: l.who?.trim() ?? '', t: [line] };
+    }
+    flush();
+  }
+  return out;
+}
+
+/** Who says a script line and what they say: its first turn. */
 export function speakerOf(l: { t: string; who?: string }): { who: string; t: string } {
-  const t = l.t.trim();
-  const m = /^([A-Z][A-Z0-9 .'’&-]*[A-Z0-9])(\s*\([^)]*\))?\s*:\s*/.exec(t);
-  if (l.who?.trim()) return { who: l.who.trim(), t: m && norm(m[1]) === norm(l.who) ? t.slice(m[0].length) : t };
-  return m ? { who: m[1], t: t.slice(m[0].length) } : { who: '', t };
+  return turnsOf([l])[0] ?? { who: l.who?.trim() ?? '', t: '' };
 }
 
 /** The speakers in a script, in the order they first speak. Names that differ only in case are one speaker. */
 export function speakersOf(script: { t: string; who?: string }[]): string[] {
   const seen = new Map<string, string>();
-  for (const l of script) { const { who, t } = speakerOf(l); if (who && t && !seen.has(norm(who))) seen.set(norm(who), who); }
+  for (const { who } of turnsOf(script)) if (who && !seen.has(norm(who))) seen.set(norm(who), who.toUpperCase() === who ? who : who.toUpperCase());
   return [...seen.values()];
 }
 
 /** One speaker's lines, verbatim and without their name, one per paragraph: ready for a teleprompter. */
 export function linesFor(script: { t: string; who?: string }[], who: string): string {
-  return script.map(speakerOf).filter(l => l.t && norm(l.who) === norm(who)).map(l => l.t).join('\n\n');
+  return turnsOf(script).filter(l => norm(l.who) === norm(who)).map(l => l.t).join('\n\n');
+}
+
+/* ---------- The script as one text box ----------
+ * One paragraph per turn, "NAME: words" for a named speaker, blank lines between. A line an agent left for her to
+ * fill shows as "[needs you: ...]" so it survives the round trip. */
+const NEEDS = /^\[needs you:\s*([\s\S]*)\]$/;
+function lineText(l: ScriptText): string {
+  if (!l.t.trim()) return l.g ? `[needs you: ${l.g}]` : '';
+  const t = l.t.trim();
+  const who = l.who?.trim();
+  return who && !prefixOf(t.split('\n')[0], knownOf([l])) ? `${who.toUpperCase()}: ${t}` : t;
+}
+type ScriptText = { t: string; d: boolean; g?: string; who?: string };
+
+/** The whole script as the text she edits. */
+export function scriptToText(script: ScriptText[]): string {
+  return script.map(lineText).filter(Boolean).join('\n\n');
+}
+
+/** Her edited text back into script lines: each paragraph splits at speaker names, one line per turn. A line that
+ * reads exactly as before keeps its drafted mark and its "needs you"; anything she changed or wrote is hers. */
+export function textToScript(text: string, prev: ScriptText[]): ScriptText[] {
+  const before = new Map<string, ScriptText>();
+  for (const l of prev) { const k = lineText(l); if (k && !before.has(k)) before.set(k, l); }
+  const known = knownOf(prev);
+  const out: ScriptText[] = [];
+  for (const para of text.split(/\n\s*\n/)) {
+    const p = para.trim();
+    if (!p) continue;
+    const need = NEEDS.exec(p);
+    if (need) { out.push({ t: '', d: before.get(p)?.d ?? false, g: need[1].trim() }); continue; }
+    // Split at a line that starts with a speaker's name.
+    const chunks: string[][] = [];
+    for (const line of p.split('\n')) {
+      const pre = prefixOf(line.trim(), known);
+      if (pre) known.add(norm(pre.who));
+      if (pre || !chunks.length) chunks.push([line]); else chunks[chunks.length - 1].push(line);
+    }
+    for (const c of chunks) {
+      const t = c.join('\n').trim();
+      const pre = prefixOf(t, known);
+      const old = before.get(t);
+      out.push({ t, d: old?.d ?? false, ...(old?.g ? { g: old.g } : {}), ...(pre ? { who: pre.who.toUpperCase() } : {}) });
+    }
+  }
+  return out;
+}
+
+/** The whole script for a teleprompter: every turn, names kept, one per paragraph; "needs you" lines left out. */
+export function teleprompterText(script: { t: string; who?: string }[]): string {
+  return turnsOf(script).map(l => l.who ? `${l.who.toUpperCase()}: ${l.t}` : l.t).join('\n\n');
 }

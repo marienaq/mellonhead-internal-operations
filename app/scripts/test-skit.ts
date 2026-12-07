@@ -1,7 +1,7 @@
 /* Tests for skit rounds: the pure rules (src/lib/skit.ts) and the writer's run (netlify/lib/skit.ts), with a fake
  * database (including the round guard and add_skit_round) and a fake Claude. No network, no cost.
  * Run: npx tsx scripts/test-skit.ts */
-import { cutOf, isEmpty, isHer, isSkit, labelOf, openBeats, settle, versionOf, type Choices, type Round, type RoundBody } from '../src/lib/skit';
+import { cutOf, isEmpty, isHer, isSkit, labelOf, linesFor, openBeats, scriptToText, settle, speakersOf, teleprompterText, textToScript, turnsOf, versionOf, type Choices, type Round, type RoundBody } from '../src/lib/skit';
 import { buildRound, cantWrite, CRAFT, historyOf, kindOf, runSkit, SKILL_SKIT, skitPrompt, skitSystem, startSkit, type SkitContext } from '../netlify/lib/skit';
 import { type Row } from '../netlify/lib/story';
 
@@ -308,6 +308,36 @@ await (async () => {
   check('cantWrite: settled says reopen', String(cantWrite({ ...ctx, rounds: [{ state: 'settled' } as Round] })).includes('Reopen'));
   check('system prompt is one cached block', skitSystem(ctx).length === 1 && !!skitSystem(ctx)[0].cache_control);
   check('prompt forbids writing her lines and asks for placeholders', skitSystem(ctx)[0].text.includes('never yours to write') && skitPrompt(ctx).includes('round 1'));
+}
+
+
+/* ---------- The script as one text box, and copying one character's lines ---------- */
+{
+  // As saved on 2026-12-05: one line holds several turns, and some `who` tags don't match the name in the text.
+  const s = [
+    { t: 'ANCHOR: Why so generic? Let\'s go live.', d: false, who: 'ANCHOR' },
+    { t: 'ANCHOR: What can viewers do?', d: true, who: 'ANCHOR' },
+    { t: 'REPORTER: Document what you know.\nANCHOR: That sounds painful.\nREPORTER: It can be.', d: false, who: 'REPORTER' },
+    { t: 'ANCHOR: So three things.', d: false, who: 'REPORTER' },
+    { t: '', d: true, g: 'a line about connectors', who: 'REPORTER' },
+    { t: 'no name here', d: false, who: 'REPORTER' },
+    { t: '', d: false, who: 'REPORTER' },
+  ];
+  check('copy: a line with two speakers splits between them', linesFor(s, 'ANCHOR') === "Why so generic? Let's go live.\n\nWhat can viewers do?\n\nThat sounds painful.\n\nSo three things.", linesFor(s, 'ANCHOR'));
+  check('copy: the name in the text wins over a wrong tag; no name uses the tag', linesFor(s, 'reporter') === 'Document what you know.\n\nIt can be.\n\nno name here', linesFor(s, 'REPORTER'));
+  check('speakers in order of first turn', speakersOf(s).join() === 'ANCHOR,REPORTER', speakersOf(s));
+  check('teleprompter: every turn with its name, needs-you left out', teleprompterText(s).split('\n\n').length === 7 && !teleprompterText(s).includes('needs you'), teleprompterText(s));
+  const txt = scriptToText(s);
+  check('text box: needs-you shows as a marker', txt.includes('[needs you: a line about connectors]'), txt);
+  check('text box: a tagged line without a name in its text gets one', txt.includes('REPORTER: no name here'), txt);
+  const back = textToScript(txt, s);
+  check('text box: round trip keeps the turns', JSON.stringify(turnsOf(back)) === JSON.stringify(turnsOf(s)), turnsOf(back));
+  check('text box: an untouched drafted line stays drafted; needs-you survives', back.filter(l => l.d).length === 2 && back.some(l => l.g === 'a line about connectors'), back);
+  check('text box: one paragraph per turn after a round trip', back.length === 8 && back.every(l => !l.t.includes('\n')), back);
+  const edited = textToScript(txt.replace('What can viewers do?', 'So what can viewers do?'), s);
+  check('text box: editing a drafted line makes it hers', edited.every(l => !(l.d && l.t.includes('So what can viewers'))), edited);
+  const typed = textToScript('Anchor: hi\n\nREPORTER: hello\nON SCREEN: big text\nanchor: bye', [{ t: 'ANCHOR: old', d: false, who: 'ANCHOR' }]);
+  check('text box: a known name in any case is a speaker; a cue is not', linesFor(typed, 'ANCHOR') === 'hi\n\nbye' && linesFor(typed, 'REPORTER') === 'hello\nON SCREEN: big text', typed);
 }
 
 console.log(failures ? `\n${failures} failed` : '\nAll passed');
