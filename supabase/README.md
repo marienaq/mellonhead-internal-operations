@@ -1,7 +1,8 @@
 # Supabase: mellonhead
 
-This folder is the one home for the database schema of every Mellonhead app.
-All migrations for all schemas go here, and are applied to QA before production.
+This folder holds the migrations for `content`, `website` and the shared setup, applied to QA
+before production. The `learn` schema is the exception: its migrations live in learn-mellonhead
+(`supabase/migrations/`) and Mariena applies them, per mellonhead-team `product/decisions.md`.
 
 | Project | Ref | Role |
 |---|---|---|
@@ -13,8 +14,8 @@ All migrations for all schemas go here, and are applied to QA before production.
 |---|---|---|
 | `content` | Internal content planning, `mh` CLI | Listed, confirmed `@mellonhead.co` staff only (`content.is_owner()`) |
 | `website` | Public website (mellonhead-events) | Anyone can read; nobody writes through the API |
-| `learn` | Learn app (not built yet) | Signed-in users, gated by RLS |
-| `public` | MellonheadLabsBolt (idle since 2025-07): `content_items`, `generation_jobs` | Secret key only |
+| `learn` | Learn app (learn-mellonhead) | Not exposed in the Data API; grants come only from Learn's own migrations |
+| `public` | Nothing (MellonheadLabsBolt's tables dropped 2026-12-08) | New tables get no public or signed-in access by default |
 
 The website never reads `learn` directly: course previews reach it through views in `website`
 that select only published courses and preview columns.
@@ -24,7 +25,8 @@ that select only published courses and preview columns.
 - Run CLI commands through `scripts/with-env`, which loads that file without printing it:
   `scripts/with-env supabase db push --remote`
 - Migrations are in `migrations/`; every schema change is a new file.
-- New schemas must also be added under Project Settings → Data API → Exposed schemas, in both projects.
+- Exposed schemas (Project Settings → Data API), the same in both projects: `public, graphql_public, content, website`.
+  Not `learn`.
 
 ## Rules built into the schema
 - `content` is staff-only: a row in `content.app_users`, an email at exactly `mellonhead.co`, and a
